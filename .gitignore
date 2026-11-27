@@ -1,0 +1,29 @@
+# Secrets and personal settings
+.env
+.env.*
+!.env.example
+config.json
+
+# Local copies holding real network details
+*.local.md
+*.local.yaml
+
+# Data created at run time (your lists and history)
+backups/
+history.jsonl
+*.log
+.write-test
+
+# Builds and Python
+*.tar
+.venv/
+__pycache__/
+*.py[cod]
+
+# Editors and operating system
+.vscode/
+.idea/
+.claude/
+.DS_Store
+Thumbs.db
+desktop.ini

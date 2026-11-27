@@ -1,0 +1,7 @@
+# Send only what the image needs, so logins, backups and history can never end up in it.
+*
+!requirements.txt
+!core.py
+!web.py
+!static/**
+!tools/*.py

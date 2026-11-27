@@ -1,0 +1,407 @@
+"""Offline tests: run core.py against tiny fake Pi-hole and AdGuard servers."""
+import json
+import os
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import unquote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core import (  # noqa: E402
+    SETTING_DEFAULTS,
+    AdGuard,
+    Entry,
+    PiHole,
+    add_records,
+    apply_sync,
+    check_local,
+    check_sync,
+    extract_domain,
+    leftover_warning,
+    list_rows,
+    load_env,
+    load_settings,
+    parse_input,
+    parse_records,
+    preview,
+    read_history,
+    snapshot_local,
+    track,
+)
+
+PH = {"allow": set(), "deny": set()}  # (kind, value)
+PH_OFF = set()  # values of disabled Pi-hole entries
+AG = {"rules": ["! my comment", "||keepme.com^"]}
+HOSTS = ["192.0.2.10 mynas", "10.0.0.5 other.lan"]
+REWRITES = [
+    {"domain": "mynas", "answer": "192.0.2.10"},
+    {"domain": "app.local", "answer": "10.9.9.9"},
+]
+
+
+REQUIRED = {"mynas": "192.0.2.10", "mynas.local": "192.0.2.10", "app.local": "192.0.2.3"}
+
+
+class Fake(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body=None):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if body is not None:
+            self.wfile.write(json.dumps(body).encode())
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def do_POST(self):
+        p = self.path
+        if p == "/api/auth":
+            ok = self.body().get("password") == "pw"
+            return self.send(200 if ok else 401, {"session": {"valid": ok, "sid": "S1", "message": "bad"}})
+        if p.startswith("/api/domains/"):
+            _, _, _, typ, kind = p.split("/")
+            d = self.body()["domain"]
+            if (kind, d) in PH[typ]:
+                return self.send(201, {"processed": {"errors": [{"item": d, "error": "UNIQUE constraint failed"}]}})
+            PH[typ].add((kind, d))
+            return self.send(201, {"processed": {"errors": [], "success": [{"item": d}]}})
+        if p == "/control/filtering/set_rules":
+            AG["rules"] = self.body()["rules"]
+            return self.send(200, {})
+        if p == "/control/rewrite/add":
+            REWRITES.append(self.body())
+            return self.send(200, {})
+        self.send(404, {})
+
+    def do_PUT(self):
+        prefix = "/api/config/dns/hosts/"
+        if self.path.startswith(prefix) and self.headers.get("sid") == "S1":
+            HOSTS.append(unquote(self.path[len(prefix):]))
+            return self.send(201, {})
+        self.send(404, {})
+
+    def do_DELETE(self):
+        p = self.path
+        if p == "/api/auth":
+            return self.send(204)
+        if p.startswith("/api/domains/"):
+            _, _, _, typ, kind, value = p.split("/", 5)
+            PH[typ].discard((kind, unquote(value)))
+            return self.send(204)
+        self.send(404, {})
+
+    def do_GET(self):
+        if self.path == "/control/filtering/status":
+            if self.headers.get("Authorization") is None:
+                return self.send(401, {})
+            return self.send(200, {"user_rules": AG["rules"]})
+        if self.path == "/api/domains" and self.headers.get("sid") == "S1":
+            items = [
+                {"type": typ, "kind": kind, "domain": value, "enabled": value not in PH_OFF, "groups": [0]}
+                for typ, values in PH.items()
+                for kind, value in sorted(values)
+            ]
+            return self.send(200, {"domains": items})
+        if self.path == "/control/rewrite/list":
+            return self.send(200, REWRITES)
+        if self.path == "/api/config/dns/hosts" and self.headers.get("sid") == "S1":
+            return self.send(200, {"config": {"dns": {"hosts": HOSTS}}})
+        self.send(404, {})
+
+
+def main():
+    srv = HTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+
+    # domain parsing
+    assert extract_domain("https://www.Example.com/a/b?x=1") == "example.com"
+    assert extract_domain("sub.example.co.in:8080/x") == "sub.example.co.in"
+    for bad in ("", "localhost", "http://"):
+        try:
+            extract_domain(bad)
+            raise SystemExit(f"should reject {bad!r}")
+        except ValueError:
+            pass
+
+    # input in plain, Pi-hole or AdGuard form
+    for text, expected in {
+        "Example.com": ("example.com", False),
+        "*.example.com": ("example.com", False),
+        "||www.example.com^": ("www.example.com", False),
+        "|example.com^": ("example.com", False),
+        "@@||example.com^": ("example.com", True),
+        r"(\.|^)my-site\.com$": ("my-site.com", False),
+        r"(^|\.)my\-site\.com$": ("my-site.com", False),
+        "0.0.0.0 example.com": ("example.com", False),
+        "_dmarc.example.com": ("_dmarc.example.com", False),
+        "bücher.de": ("xn--bcher-kva.de", False),
+    }.items():
+        assert parse_input(text) == expected, (text, parse_input(text))
+    for bad in ("192.0.2.1", "192.168.1.5 nas.lan", "-bad.com", "a..com", "||example.com^$important",
+                "^ads[0-9]+", "two words.com", "x" * 64 + ".com"):
+        try:
+            parse_input(bad)
+            raise SystemExit(f"should reject {bad!r}")
+        except ValueError:
+            pass
+    assert preview("block", "my-site.com") == "Deny my-site.com and its subdomains (regex), on the ticked servers."
+    assert AdGuard._rule("allow", "a.com") == r"@@/(\.|^)a\.com$/$important"
+    assert AdGuard._parse_rule(AdGuard._rule("deny", "a-b.com")) == [Entry("deny", "a-b.com", "subdomains")]
+
+    # tables show domains, not rule syntax
+    group = Entry("allow", r"(\.|^)(demo|sample(cdn)?)\.com$", "pattern")
+    ph_view = {group: "on", Entry("allow", "*acme*", "pattern"): "on", Entry("allow", ".*zeta.*", "pattern"): "on"}
+    ag_view = {e: "on" for r in (
+        "@@||img.demo.com^$important",
+        r"@@/(^|\.)mirror\.[a-z]+$/$important",
+        "/^(.+[-_.])?(logs|diag)\\./",
+    ) for e in AdGuard._parse_rule(r)}
+    assert Entry("allow", "img.demo.com", "subdomains") in ag_view
+    both = {"Pi-hole": ph_view, "AdGuard": ag_view}
+    assert list_rows(both, "allow", ["Pi-hole", "AdGuard"]) == [
+        ("demo.com", "yes", "-"),
+        ("img.demo.com", "yes", "yes"),
+        ("sample.com", "yes", "-"),
+        ("samplecdn.com", "yes", "-"),
+        ("*acme* (not a valid pattern, check it)", "yes", "-"),
+        ("any name containing zeta", "yes", "-"),
+        ("mirror (any ending)", "-", "yes"),
+    ], list_rows(both, "allow", ["Pi-hole", "AdGuard"])
+    assert list_rows(both, "deny", ["Pi-hole", "AdGuard"]) == [("names with a part called logs, diag", "-", "yes")]
+
+    ph, ag = PiHole(base, "pw"), AdGuard(base, "u", "p")
+
+    # AdGuard bare domains and hosts lines are exact denies, and Remove clears them
+    AG["rules"] = ["Example.com", "0.0.0.0 example.com other.com", "192.168.1.5 example.com", "! example.com"]
+    assert Entry("deny", "example.com", "exact") in ag.read_lists()
+    ag.apply("remove", "example.com")
+    assert AG["rules"] == ["0.0.0.0 other.com", "192.168.1.5 example.com", "! example.com"], AG["rules"]
+    AG["rules"] = ["! my comment", "||keepme.com^"]
+
+    # block: always a regex, on both servers
+    deny_rule = r"/(\.|^)example\.com$/"
+    allow_rule = r"@@/(\.|^)example\.com$/$important"
+    print(ph.apply("block", "example.com"))
+    print(ag.apply("block", "example.com"))
+    assert PH["deny"] == {("regex", r"(\.|^)example\.com$")}
+    assert deny_rule in AG["rules"]
+
+    # repeat is idempotent
+    ph.apply("block", "example.com")
+    assert len(PH["deny"]) == 1
+    ag.apply("block", "example.com")
+    assert AG["rules"].count(deny_rule) == 1
+
+    # allow flips it and removes the block, including an old exact entry
+    PH["deny"].add(("exact", "example.com"))
+    AG["rules"].append("|example.com^")
+    ph.apply("allow", "example.com")
+    ag.apply("allow", "example.com")
+    assert not PH["deny"] and PH["allow"] == {("regex", r"(\.|^)example\.com$")}
+    assert AG["rules"] == ["! my comment", "||keepme.com^", allow_rule]
+
+    # remove clears everything, other rules survive
+    ph.apply("remove", "example.com")
+    ag.apply("remove", "example.com")
+    assert not PH["deny"] and not PH["allow"]
+    assert AG["rules"] == ["! my comment", "||keepme.com^"]
+
+    # wrong password
+    try:
+        PiHole(base, "nope").apply("block", "example.com")
+        raise SystemExit("expected login failure")
+    except RuntimeError as e:
+        assert "login failed" in str(e)
+
+    # local DNS: check is read only and reports status and differences
+    before = (list(HOSTS), list(REWRITES))
+    lines, missing = check_local([ph, ag], REQUIRED)
+    report = "\n".join(lines)
+    assert (HOSTS, REWRITES) == before
+    assert "[different] app.local" in report and "other.lan: Pi-hole 10.0.0.5 | AdGuard (none)" in report
+    assert [(t.name, n) for t, n, _ in missing] == [
+        ("Pi-hole", "mynas.local"),
+        ("Pi-hole", "app.local"),
+        ("AdGuard", "mynas.local"),
+    ], missing
+
+    # adding keeps existing entries, and running it twice adds nothing new
+    add_records(missing)
+    assert HOSTS == before[0] + ["192.0.2.10 mynas.local", "192.0.2.3 app.local"]
+    assert REWRITES[:2] == before[1] and len(REWRITES) == 3
+    assert all("skipped" in line for line in add_records(missing))
+    assert len(HOSTS) == 4 and len(REWRITES) == 3
+
+    # custom rules and disabled rewrites need review, so they are never added
+    AG["rules"] = ["||app.local^$dnsrewrite=192.0.2.3", "192.0.2.10 mynas.local"]
+    REWRITES[:] = [{"domain": "mynas", "answer": "192.0.2.10", "enabled": False}]
+    lines, missing = check_local([ag], REQUIRED)
+    assert not missing and sum("[review]" in line for line in lines) == 3, lines
+
+    # the LOCAL_RECORDS setting
+    assert parse_records("") == {}
+    assert parse_records(" MyNas = 192.0.2.10 , app.local=192.0.2.3,") == {
+        "mynas": "192.0.2.10",
+        "app.local": "192.0.2.3",
+    }
+    for bad in ("mynas", "=192.0.2.10", "mynas=nowhere"):
+        try:
+            parse_records(bad)
+            raise SystemExit(f"should reject {bad!r}")
+        except ValueError:
+            pass
+
+    # a failing server is reported without stopping the other
+    lines, _ = check_local([PiHole(base, "nope"), ag], REQUIRED)
+    assert lines[0].startswith("Pi-hole: FAILED") and any(x.startswith("AdGuard:") for x in lines)
+
+    # remove also clears the wildcard spelling made by the Pi-hole web page
+    PH["deny"] = {("regex", r"(\.|^)my-site\.com$"), ("regex", "^ads[0-9]+")}
+    ph.apply("remove", "my-site.com")
+    assert PH["deny"] == {("regex", "^ads[0-9]+")}
+
+    # reading both lists in a shared form
+    PH["allow"] = {("exact", "good.com"), ("exact", "clash.com")}
+    PH["deny"] = {("regex", r"(\.|^)my-site\.com$"), ("regex", "^ads[0-9]+"), ("exact", "off.com")}
+    PH_OFF.add("off.com")
+    AG["rules"] = [
+        "! note",
+        "||bad.com^",
+        "@@|fine.com^",
+        "||clash.com^",
+        "0.0.0.0 hosts-block.com",
+        "192.168.1.5 nas.lan",
+        "||x.com^$client=1.2.3.4",
+        "||app.local^$dnsrewrite=192.0.2.3",
+    ]
+    a, b = ph.read_lists(), ag.read_lists()
+    assert a[Entry("deny", "my-site.com", "subdomains")] == "on"
+    assert a[Entry("deny", "off.com", "exact")] == "disabled"
+    assert a[Entry("deny", "^ads[0-9]+", "pattern")] == "on"
+    assert set(b) == {
+        Entry("deny", "bad.com", "subdomains"),
+        Entry("allow", "fine.com", "exact"),
+        Entry("deny", "clash.com", "subdomains"),
+        Entry("deny", "hosts-block.com", "exact"),
+        Entry("deny", "||x.com^$client=1.2.3.4", "pattern"),
+    }, b
+    rows = list_rows({"Pi-hole": a, "AdGuard": None}, "allow", ["Pi-hole", "AdGuard"])
+    assert ("good.com", "exact only", "?") in rows
+
+    # sync plan is read only and skips conflicts, disabled and one-server rules
+    before = ({k: set(v) for k, v in PH.items()}, list(AG["rules"]))
+    adds, skipped = check_sync(ph, ag)
+    assert (PH, AG["rules"]) == before
+    planned = {(t.name, e.action, e.domain) for t, e in adds}
+    assert planned == {
+        ("AdGuard", "allow", "good.com"),
+        ("AdGuard", "deny", "my-site.com"),
+        ("Pi-hole", "deny", "bad.com"),
+        ("Pi-hole", "deny", "hosts-block.com"),
+        ("Pi-hole", "allow", "fine.com"),
+        # exact entries also get the regex on their own server
+        ("Pi-hole", "allow", "good.com"),
+        ("AdGuard", "deny", "hosts-block.com"),
+        ("AdGuard", "allow", "fine.com"),
+    }, planned
+    assert any(x.startswith("clash.com") for x in skipped) and any(x.startswith("off.com") for x in skipped)
+
+    # only confirmed entries are added, nothing is removed, a second sync is empty
+    apply_sync(ph, ag, adds[:1])
+    assert len(check_sync(ph, ag)[0]) == len(adds) - 1
+    apply_sync(ph, ag, check_sync(ph, ag)[0])
+    assert check_sync(ph, ag)[0] == []
+    assert all(before[0][k] <= PH[k] for k in PH) and AG["rules"][: len(before[1])] == before[1]
+    assert r"@@/(\.|^)good\.com$/$important" in AG["rules"] and r"/(\.|^)my-site\.com$/" in AG["rules"]
+    assert ("regex", r"(\.|^)bad\.com$") in PH["deny"] and ("regex", r"(\.|^)fine\.com$") in PH["allow"]
+    assert all(kind == "regex" for typ in PH for kind, value in PH[typ] - before[0][typ])
+
+    # $important rules: covered ones are skipped, opposite ones reported, Remove clears them
+    PH["allow"] = {("regex", r"(\.|^)(shop|fire)\.(com|in)$")}
+    PH["deny"] = set()
+    PH_OFF.clear()
+    AG["rules"] = ["@@||shop.in^$important", "||fire.com^$important", "@@||new.com^$important"]
+    adds, skipped = check_sync(ph, ag)
+    assert [(t.name, e.domain) for t, e in adds] == [("Pi-hole", "new.com")], adds
+    assert any(x.startswith("fire.com: allowed") for x in skipped), skipped
+    assert "1 pattern rule(s) on Pi-hole are not copied" in skipped
+    assert "still allowed" in leftover_warning(ph.read_lists(), "block", "shop.in")
+    assert leftover_warning(ph.read_lists(), "block", "other.com") == ""
+    ag.apply("block", "new.com")
+    assert "@@||new.com^$important" not in AG["rules"] and r"/(\.|^)new\.com$/" in AG["rules"]
+
+    # history records what really changed, including removals and partial failures
+    with tempfile.TemporaryDirectory() as folder:
+        log, warnings = Path(folder) / "history.jsonl", []
+        assert read_history(log) == []
+        PH["allow"], PH["deny"], AG["rules"] = {("exact", "site.com")}, set(), ["@@|site.com^"]
+        for t in (ph, ag):
+            track([t], "Apply", lambda: t.apply("block", "site.com"), log, warnings.append)
+        got = {(c["server"], c["change"], c["list"], c["domain"]) for c in read_history(log)}
+        assert got == {
+            (name, change, where, domain)
+            for name in ("Pi-hole", "AdGuard")
+            for change, where, domain in (
+                ("removed", "allow", "site.com (this name only)"),
+                ("added", "deny", "site.com"),
+            )
+        }, got
+        count = len(read_history(log))
+        track([ag], "Apply", lambda: ag.apply("block", "site.com"), log, warnings.append)
+        assert len(read_history(log)) == count  # nothing changed, nothing recorded
+
+        def half_done():
+            ag.apply("remove", "site.com")
+            raise RuntimeError("boom")
+
+        try:
+            track([ag], "Apply", half_done, log, warnings.append)
+            raise SystemExit("expected failure")
+        except RuntimeError:
+            pass
+        assert read_history(log)[0]["change"] == "removed" and not warnings
+        HOSTS[:] = []
+        track([ph], "Local DNS", lambda: ph.add_local_record("a.lan", "10.0.0.1"), log, warnings.append, snapshot_local)
+        assert read_history(log)[0]["domain"] == "a.lan -> 10.0.0.1"
+        track([PiHole(base, "nope")], "Apply", lambda: None, log, warnings.append)
+        assert "history will not be recorded" in warnings[0]
+
+    # sync stops if a server cannot be read
+    try:
+        check_sync(PiHole(base, "nope"), ag)
+        raise SystemExit("expected sync to stop")
+    except RuntimeError as e:
+        assert "could not read Pi-hole" in str(e)
+
+    # .env parsing
+    with tempfile.TemporaryDirectory() as folder:
+        env = Path(folder) / ".env"
+        env.write_text('# note\nPIHOLE_PASSWORD="a=b #c"\nADGUARD_USER = me\n', encoding="utf-8-sig")
+        assert load_env(env) == {"PIHOLE_PASSWORD": "a=b #c", "ADGUARD_USER": "me"}
+        assert load_env(Path(folder) / "none") == {}
+
+        # settings: .env, then environment, then config.json (never passwords), then defaults
+        for key in SETTING_DEFAULTS:
+            os.environ.pop(key, None)
+        (Path(folder) / "config.json").write_text(
+            '{"pihole_url": "http://saved", "adguard_url": "http://saved-ag", "pihole_password": "no"}',
+            encoding="utf-8",
+        )
+        env.write_text("ADGUARD_URL=http://from-env\n", encoding="utf-8")
+        settings = load_settings(Path(folder))
+        assert settings["ADGUARD_URL"] == "http://from-env" and settings["PIHOLE_URL"] == "http://saved"
+        assert settings["PIHOLE_PASSWORD"] == "" and settings["APP_PASSWORD"] == ""
+        assert load_settings(Path(folder) / "none")["PIHOLE_URL"] == SETTING_DEFAULTS["PIHOLE_URL"]
+
+    print("ALL TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

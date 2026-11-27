@@ -1,0 +1,351 @@
+"""Web version of DNS list manager, for TrueNAS or any Docker host.
+
+Settings come from <data folder>/.env or environment variables. APP_PASSWORD is required.
+"""
+import hmac
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+from core import (
+    AdGuard,
+    Entry,
+    PiHole,
+    add_records,
+    apply_sync,
+    check_local,
+    check_sync,
+    leftover_warning,
+    list_rows,
+    load_settings,
+    make_targets,
+    parse_input,
+    parse_records,
+    preview,
+    read_history,
+    snapshot_local,
+    track,
+)
+
+ROOT = Path(__file__).resolve().parent
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+}
+SERVERS = [PiHole.name, AdGuard.name]
+ACTIONS = ("block", "allow", "remove")
+COOKIE = "dlm_session"
+SESSION_SECONDS = 12 * 3600
+MAX_BODY = 256 * 1024
+MAX_FAILURES = 5
+LOCK_SECONDS = 60
+MIN_PASSWORD = 8
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class State:
+    """Everything shared between requests."""
+
+    def __init__(self, data: Path):
+        self.data = Path(data)
+        self.history = self.data / "history.jsonl"
+        self.sessions = {}  # token -> expiry time
+        self.failures = {}  # address -> (count, locked until)
+        self.guard = threading.Lock()  # protects sessions and failures
+        self.writes = threading.Lock()  # one change to the DNS servers at a time
+
+    def settings(self):
+        return load_settings(self.data)
+
+    def required(self):
+        return parse_records(self.settings()["LOCAL_RECORDS"])
+
+    def targets(self, names=None):
+        both = make_targets(self.settings())
+        return [t for t in both if names is None or t.name in names]
+
+    # ---- login ------------------------------------------------------------ #
+    def login(self, password: str, address: str) -> str:
+        expected = self.settings()["APP_PASSWORD"]
+        with self.guard:
+            count, until = self.failures.get(address, (0, 0.0))
+            if time.time() < until:
+                raise ApiError(429, "Too many wrong passwords. Wait a minute and try again.")
+            good = len(expected) >= MIN_PASSWORD and hmac.compare_digest(password.encode(), expected.encode())
+            if not good:
+                count += 1
+                locked = time.time() + LOCK_SECONDS if count >= MAX_FAILURES else 0.0
+                self.failures[address] = (0 if locked else count, locked)
+                raise ApiError(401, "Wrong password.")
+            self.failures.pop(address, None)
+            now = time.time()
+            self.sessions = {t: e for t, e in self.sessions.items() if e > now}
+            token = secrets.token_urlsafe(32)
+            self.sessions[token] = now + SESSION_SECONDS
+            return token
+
+    def valid(self, token: str) -> bool:
+        with self.guard:
+            return self.sessions.get(token, 0) > time.time()
+
+    def logout(self, token: str):
+        with self.guard:
+            self.sessions.pop(token, None)
+
+
+# --------------------------------------------------------------------------- #
+# Actions (same behaviour as the desktop app)
+# --------------------------------------------------------------------------- #
+def read_request(body) -> tuple:
+    action = body.get("action")
+    if action not in ACTIONS:
+        raise ApiError(400, "Choose deny, allow or remove.")
+    domain, allow_rule = parse_input(str(body.get("site", "")))
+    if allow_rule and action == "block":
+        raise ApiError(400, "'@@' means allow. Choose Allow, or remove the '@@'.")
+    return action, domain
+
+
+def get_lists(state, body):
+    found, errors = {}, []
+    for t in state.targets():
+        try:
+            found[t.name] = t.read_lists()
+        except Exception as e:
+            errors.append(f"{t.name}: FAILED - {e}")
+    return {
+        "servers": SERVERS,
+        "allow": list_rows(found, "allow", SERVERS),
+        "deny": list_rows(found, "deny", SERVERS),
+        "errors": errors,
+    }
+
+
+def get_history(state, body):
+    return {"changes": read_history(state.history)[:500]}
+
+
+def post_preview(state, body):
+    action, domain = read_request(body)
+    return {"text": preview(action, domain)}
+
+
+def post_apply(state, body):
+    action, domain = read_request(body)
+    targets = state.targets(body.get("servers") or [])
+    if not targets:
+        raise ApiError(400, "Tick Pi-hole and/or AdGuard.")
+    log = [f"--- {action} {domain} ---"]
+    with state.writes:
+        for t in targets:
+            try:
+                track([t], "Apply", lambda: log.append(f"{t.name}: {t.apply(action, domain)}"), state.history, log.append)
+                warning = leftover_warning(t.read_lists(), action, domain)
+                if warning:
+                    log.append(f"{t.name}: WARNING - {warning}")
+            except Exception as e:
+                log.append(f"{t.name}: FAILED - {e}")
+    return {"log": log}
+
+
+def post_sync_plan(state, body):
+    adds, skipped = check_sync(*state.targets())
+    return {
+        "adds": [{"server": t.name, "action": e.action, "domain": e.domain} for t, e in adds],
+        "skipped": skipped,
+    }
+
+
+def post_sync_apply(state, body):
+    targets = state.targets()
+    by_name = {t.name: t for t in targets}
+    try:
+        confirmed = [
+            (by_name[a["server"]], Entry(str(a["action"]), str(a["domain"]), "subdomains")) for a in body["adds"]
+        ]
+    except (KeyError, TypeError):
+        raise ApiError(400, "Bad sync request.")
+    log = []
+    with state.writes:
+        track(targets, "Sync", lambda: log.extend(apply_sync(*targets, confirmed)), state.history, log.append)
+    return {"log": log}
+
+
+def get_dns(state, body):
+    lines, missing = check_local(state.targets(), state.required())
+    return {
+        "log": lines,
+        "missing": [
+            {"server": t.name, "name": name, "ip": ip, "request": t.describe_add(name, ip)} for t, name, ip in missing
+        ],
+    }
+
+
+def post_dns_add(state, body):
+    try:
+        approved = {(m["server"], m["name"], m["ip"]) for m in body["missing"]}
+    except (KeyError, TypeError):
+        raise ApiError(400, "Bad request.")
+    log = []
+    with state.writes:
+        # Only names that are required, still missing and confirmed by the user.
+        _, missing = check_local(state.targets(), state.required())
+        chosen = [(t, name, ip) for t, name, ip in missing if (t.name, name, ip) in approved]
+        if not chosen:
+            return {"log": ["Nothing left to add."]}
+        targets = list({t.name: t for t, _, _ in chosen}.values())
+        track(targets, "Local DNS", lambda: log.extend(add_records(chosen)), state.history, log.append, snapshot_local)
+    return {"log": log}
+
+
+ROUTES = {
+    ("GET", "/api/lists"): get_lists,
+    ("GET", "/api/history"): get_history,
+    ("GET", "/api/dns"): get_dns,
+    ("POST", "/api/preview"): post_preview,
+    ("POST", "/api/apply"): post_apply,
+    ("POST", "/api/sync/plan"): post_sync_plan,
+    ("POST", "/api/sync/apply"): post_sync_apply,
+    ("POST", "/api/dns/add"): post_dns_add,
+}
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+class Handler(BaseHTTPRequestHandler):
+    timeout = 30
+    server_version = "dns-list-manager"
+    sys_version = ""
+    state: State
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status: int, content: bytes, kind: str, cookie: str = ""):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(content)
+
+    def json(self, status: int, data, cookie: str = ""):
+        self.reply(status, json.dumps(data).encode(), "application/json", cookie)
+
+    def token(self) -> str:
+        try:
+            morsel = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
+        except CookieError:
+            return ""
+        return morsel.value if morsel else ""
+
+    def cookie(self, value: str, age: int) -> str:
+        secure = "; Secure" if os.environ.get("DNS_SECURE_COOKIES") == "1" else ""
+        return f"{COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}{secure}"
+
+    def read_body(self) -> dict:
+        """POST body. Only same-site JSON is accepted, which blocks cross-site forms."""
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != self.headers.get("Host"):
+            raise ApiError(403, "Request from another site refused.")
+        if not self.headers.get("Content-Type", "").startswith("application/json"):
+            raise ApiError(415, "Send JSON.")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ApiError(400, "Bad length.")
+        if not 0 <= length <= MAX_BODY:
+            raise ApiError(413, "Request too large.")
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            raise ApiError(400, "Bad JSON.")
+        if not isinstance(body, dict):
+            raise ApiError(400, "Bad JSON.")
+        return body
+
+    def handle_request(self, method: str):
+        path = urlparse(self.path).path
+        try:
+            if method == "GET" and path == "/healthz":
+                return self.json(200, {"ok": True})
+            if method == "GET" and path in STATIC:
+                name, kind = STATIC[path]
+                return self.reply(200, (ROOT / "static" / name).read_bytes(), kind)
+            body = self.read_body() if method == "POST" else {}
+            if (method, path) == ("POST", "/api/login"):
+                token = self.state.login(str(body.get("password", "")), self.client_address[0])
+                return self.json(200, {"ok": True}, self.cookie(token, SESSION_SECONDS))
+            route = ROUTES.get((method, path))
+            if not route and (method, path) != ("POST", "/api/logout"):
+                raise ApiError(404, "Not found.")
+            if not self.state.valid(self.token()):
+                raise ApiError(401, "Log in first.")
+            if not route:
+                self.state.logout(self.token())
+                return self.json(200, {"ok": True}, self.cookie("", 0))
+            self.json(200, route(self.state, body))
+        except ApiError as e:
+            self.json(e.status, {"error": str(e)})
+        except ValueError as e:
+            self.json(400, {"error": str(e)})
+        except RuntimeError as e:
+            self.json(502, {"error": str(e)})
+        except Exception as e:  # keep serving, and show the cause in the app log
+            print(f"{method} {path} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            self.json(500, {"error": f"Something went wrong: {type(e).__name__}"})
+
+    def do_GET(self):
+        self.handle_request("GET")
+
+    def do_POST(self):
+        self.handle_request("POST")
+
+
+def make_server(data: Path, host: str, port: int) -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"state": State(data)})
+    return ThreadingHTTPServer((host, port), handler)
+
+
+def main():
+    data = Path(os.environ.get("DNS_DATA") or ROOT)
+    port = int(os.environ.get("DNS_PORT") or 8000)
+    try:
+        probe = data / ".write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        settings = load_settings(data)
+    except (OSError, UnicodeError) as e:
+        raise SystemExit(f"CANNOT USE THE DATA FOLDER {data}: {e}\nIt must be writable and .env readable by this user.")
+    if len(settings["APP_PASSWORD"]) < MIN_PASSWORD:
+        raise SystemExit(f"Set APP_PASSWORD (at least {MIN_PASSWORD} characters) in {data / '.env'} and start again.")
+    for key in ("PIHOLE_PASSWORD", "ADGUARD_USER", "ADGUARD_PASSWORD"):
+        if not settings[key]:
+            print(f"Warning: {key} is not set in {data / '.env'}", flush=True)
+    server = make_server(data, os.environ.get("DNS_HOST") or "127.0.0.1", port)
+    print(f"DNS list manager listening on port {port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

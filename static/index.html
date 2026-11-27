@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DNS list manager</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <h1>DNS list manager</h1>
+
+  <form id="login" hidden>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button>Log in</button>
+    <p id="login-error" class="error"></p>
+  </form>
+
+  <main id="main" hidden>
+    <div class="bar">
+      <button id="sync" class="job">Sync Pi-hole and AdGuard...</button>
+      <button id="dns-check" class="job">Check local DNS</button>
+      <button id="dns-add" class="job">Add missing local DNS...</button>
+      <button id="logout" class="plain">Log out</button>
+    </div>
+
+    <nav id="tabs">
+      <button data-tab="add" class="active">Add to allow / deny</button>
+      <button data-tab="allow">Allowed</button>
+      <button data-tab="deny">Denied</button>
+      <button data-tab="history">History</button>
+    </nav>
+
+    <section id="tab-add">
+      <form id="apply">
+        <label for="site">Website</label>
+        <input id="site" type="text" placeholder="example.com" autocapitalize="off" autocomplete="off" spellcheck="false">
+        <div class="choices">
+          <label><input type="radio" name="action" value="block" checked> Deny (block)</label>
+          <label><input type="radio" name="action" value="allow"> Allow</label>
+          <label><input type="radio" name="action" value="remove"> Remove from lists</label>
+        </div>
+        <div class="choices">
+          <label><input type="checkbox" name="server" value="Pi-hole" checked> Pi-hole</label>
+          <label><input type="checkbox" name="server" value="AdGuard" checked> AdGuard</label>
+        </div>
+        <p id="preview"></p>
+        <button class="job">Apply</button>
+      </form>
+    </section>
+
+    <section id="tab-list" hidden>
+      <div class="bar">
+        <input id="filter" type="search" placeholder="Filter domains">
+        <button id="refresh" class="job">Refresh</button>
+        <span id="count"></span>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Domain</th><th>Pi-hole</th><th>AdGuard</th></tr></thead>
+          <tbody id="list-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-history" hidden>
+      <p id="history-count"></p>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Time</th><th>Change</th><th>List</th><th>Domain</th><th>Server</th><th>By</th></tr></thead>
+          <tbody id="history-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <pre id="log" aria-live="polite"></pre>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
