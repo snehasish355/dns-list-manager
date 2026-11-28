@@ -92,6 +92,12 @@ Entries are always **regex rules covering the domain and its subdomains**.
 - The log warns you if a grouped rule still overrides a Deny or Remove. Edit such
   rules on the server's own web page.
 
+### Entries to check
+
+An allowed domain whose Pi-hole comment starts with `review:` is highlighted in the web app's
+**Allowed** tab. It marks a domain that was unblocked from the logs and not yet checked by a person.
+Choose **Allow** for it on the Dashboard to keep it (the mark goes away), or **Remove from lists**.
+
 ### Reading the tables
 
 Only your own entries are shown: Pi-hole's domain list and AdGuard's custom

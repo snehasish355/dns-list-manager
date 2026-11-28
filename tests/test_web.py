@@ -121,6 +121,7 @@ def main():
         assert [(x["name"], x["total"], x["blocked"]) for x in stats] == [("Pi-hole", 200, 50), ("AdGuard", 80, 13)]
 
         lists = get("/api/lists").json()
+        assert lists["review"] == []
         assert lists["allow"] == [["good.com", "exact only", "-"]] and lists["deny"] == [["bad.com", "-", "yes"]]
         assert "example.com" in post("/api/preview", apply).json()["text"]
         assert post("/api/preview", {"site": "bad input", "action": "block"}).status_code == 400

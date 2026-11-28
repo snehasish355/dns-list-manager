@@ -16,6 +16,8 @@ import requests
 
 TIMEOUT = 10
 COMMENT = "dns-list-manager"
+# Pi-hole comment prefix: allowed after being blocked, still to be checked by a person.
+REVIEW = "review:"
 
 Records = Dict[str, Set[str]]  # name -> answers
 Notes = Dict[str, str]  # name -> why it needs a manual look
@@ -399,10 +401,10 @@ class PiHole:
         if r.status_code not in (200, 204, 404):
             r.raise_for_status()
 
-    def _add(self, typ: str, kind: str, value: str) -> str:
+    def _add(self, typ: str, kind: str, value: str, comment: str = COMMENT) -> str:
         r = self.s.post(
             f"{self.api}/domains/{typ}/{kind}",
-            json={"domain": value, "comment": COMMENT, "groups": [0], "enabled": True},
+            json={"domain": value, "comment": comment, "groups": [0], "enabled": True},
             timeout=TIMEOUT,
         )
         if r.status_code in (200, 201):
@@ -469,7 +471,20 @@ class PiHole:
         finally:
             self._logout()
 
-    def apply(self, action: str, domain: str) -> str:
+    def read_review(self) -> List[str]:
+        """Allowed domains still marked for a manual check."""
+        self._login()
+        try:
+            return sorted(
+                self._parse(item).domain
+                for item in self._domains()
+                if item["type"] == "allow" and (item.get("comment") or "").startswith(REVIEW)
+            )
+        finally:
+            self._logout()
+
+    def apply(self, action: str, domain: str, comment: str = COMMENT) -> str:
+        """Allow, block or remove a domain. Applying it again replaces its comment."""
         self._login()
         try:
             # Clear this domain from both lists first (exact and subdomain forms).
@@ -481,7 +496,7 @@ class PiHole:
                 return "removed from allow and deny lists"
             typ = "deny" if action == "block" else "allow"
             kind, value = self._entry(domain)
-            result = self._add(typ, kind, value)
+            result = self._add(typ, kind, value, comment)
             return f"{domain} {result} ({typ} list)"
         finally:
             self._logout()

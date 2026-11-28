@@ -29,7 +29,9 @@ __pycache__/
 # Editors and operating system
 .vscode/
 .idea/
-.claude/
+# Claude Code: share the project skills, keep personal settings private
+.claude/*
+!.claude/skills/
 .DS_Store
 Thumbs.db
 desktop.ini

@@ -98,7 +98,7 @@ const BADGES = new Map([
   ["added", "good"], ["removed", "bad"], ["allow", "good"], ["deny", "bad"], ["local DNS", "info"],
 ]);
 
-function fill(tbody, rows) {
+function fill(tbody, rows, review = new Set()) {
   tbody.replaceChildren(...rows.map((cells) => {
     const tr = document.createElement("tr");
     for (const cell of cells) {
@@ -113,11 +113,16 @@ function fill(tbody, rows) {
       }
       tr.append(td);
     }
+    if (review.has(cells[0])) {
+      tr.className = "review";
+      tr.firstElementChild.append(make("span", "badge warn tag", "review"));
+    }
     return tr;
   }));
 }
 
 function showLists() {
+  $("review-note").hidden = true;
   if (!lists || (tab !== "allow" && tab !== "deny")) {
     fill($("list-rows"), []);
     $("count").textContent = "Not loaded yet.";
@@ -125,7 +130,14 @@ function showLists() {
   }
   const wanted = $("filter").value.trim().toLowerCase();
   const rows = lists[tab].filter((row) => row[0].toLowerCase().includes(wanted));
-  fill($("list-rows"), rows);
+  // Entries unblocked from the logs are highlighted until someone has checked them.
+  const review = new Set(tab === "allow" ? lists.review : []);
+  // Marked rows come first, so they are not lost in a long list.
+  rows.sort((a, b) => review.has(b[0]) - review.has(a[0]));
+  fill($("list-rows"), rows, review);
+  $("review-note").hidden = !review.size;
+  $("review-note").textContent = `${review.size} highlighted: allowed after being blocked. `
+    + "To keep one, choose Allow for it on the Dashboard; to undo, choose Remove from lists.";
   $("count").textContent = `${rows.length} of ${lists[tab].length} rows (your own lists only).`;
 }
 

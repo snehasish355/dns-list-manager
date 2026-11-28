@@ -128,10 +128,12 @@ def read_request(body) -> tuple:
 
 
 def get_lists(state, body):
-    found, errors = {}, []
+    found, errors, review = {}, [], []
     for t in state.targets():
         try:
             found[t.name] = t.read_lists()
+            if t.name == PiHole.name:  # review marks live in Pi-hole comments
+                review = t.read_review()
         except Exception as e:
             errors.append(f"{t.name}: FAILED - {e}")
     return {
@@ -139,6 +141,7 @@ def get_lists(state, body):
         "allow": list_rows(found, "allow", SERVERS),
         "deny": list_rows(found, "deny", SERVERS),
         "errors": errors,
+        "review": review,
     }
 
 

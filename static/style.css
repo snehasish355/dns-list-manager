@@ -175,6 +175,13 @@ tbody:empty::after { content: "Nothing to show."; display: block; padding: 20px;
 .off { background: var(--soft); color: var(--muted); }
 .none { color: var(--muted); font-weight: 400; }
 
+/* ---- entries waiting for a manual check --------------------------------- */
+tbody tr.review, tbody tr.review:hover { background: var(--amber-soft); }
+tr.review td:first-child { box-shadow: inset 4px 0 0 var(--amber); }
+.tag { margin-left: 10px; border: 1px solid var(--amber); }
+.review-note { margin: 0; padding: 10px 20px; background: var(--amber-soft); color: var(--heading);
+  border-bottom: 1px solid var(--line); }
+
 /* ---- activity log ------------------------------------------------------- */
 .card h2.log-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px;
   padding-bottom: 8px; }

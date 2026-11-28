@@ -10,6 +10,7 @@ from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core import (  # noqa: E402
+    REVIEW,
     SETTING_DEFAULTS,
     AdGuard,
     Entry,
@@ -34,6 +35,7 @@ from core import (  # noqa: E402
 
 PH = {"allow": set(), "deny": set()}  # (kind, value)
 PH_OFF = set()  # values of disabled Pi-hole entries
+PH_COMMENT = {}  # value -> comment
 AG = {"rules": ["! my comment", "||keepme.com^"]}
 HOSTS = ["192.0.2.10 mynas", "192.0.2.105 other.lan"]
 REWRITES = [
@@ -67,10 +69,12 @@ class Fake(BaseHTTPRequestHandler):
             return self.send(200 if ok else 401, {"session": {"valid": ok, "sid": "S1", "message": "bad"}})
         if p.startswith("/api/domains/"):
             _, _, _, typ, kind = p.split("/")
-            d = self.body()["domain"]
+            sent = self.body()
+            d = sent["domain"]
             if (kind, d) in PH[typ]:
                 return self.send(201, {"processed": {"errors": [{"item": d, "error": "UNIQUE constraint failed"}]}})
             PH[typ].add((kind, d))
+            PH_COMMENT[d] = sent.get("comment")
             return self.send(201, {"processed": {"errors": [], "success": [{"item": d}]}})
         if p == "/control/filtering/set_rules":
             AG["rules"] = self.body()["rules"]
@@ -111,7 +115,8 @@ class Fake(BaseHTTPRequestHandler):
             return self.send(200, {"user_rules": AG["rules"]})
         if self.path == "/api/domains" and self.headers.get("sid") == "S1":
             items = [
-                {"type": typ, "kind": kind, "domain": value, "enabled": value not in PH_OFF, "groups": [0]}
+                {"type": typ, "kind": kind, "domain": value, "enabled": value not in PH_OFF, "groups": [0],
+                 "comment": PH_COMMENT.get(value)}
                 for typ, values in PH.items()
                 for kind, value in sorted(values)
             ]
@@ -224,6 +229,15 @@ def main():
     # query statistics: safe search rewrites do not count as blocked
     assert ph.read_stats() == {"total": 200, "blocked": 50, "period": "last 24 hours"}
     assert ag.read_stats() == {"total": 80, "blocked": 13, "period": "last 24 hours"}
+
+    # review marks: set through the comment, listed, and cleared by allowing again
+    PH["allow"], PH["deny"] = set(), set()
+    ph.apply("allow", "video.example.com", REVIEW + " from logs")
+    ph.apply("allow", "other.example.com")
+    assert ph.read_review() == ["video.example.com"]
+    ph.apply("allow", "video.example.com")
+    assert ph.read_review() == [] and len(PH["allow"]) == 2
+    PH["allow"] = set()
 
     # wrong password
     try:
