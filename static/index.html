@@ -3,78 +3,105 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>DNS list manager</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <h1>DNS list manager</h1>
-
-  <form id="login" hidden>
+  <form id="login" class="card" hidden>
+    <h1 class="brand"><span class="logo" aria-hidden="true"></span>DNS list manager</h1>
     <label for="password">Password</label>
     <input id="password" type="password" autocomplete="current-password" required>
-    <button>Log in</button>
+    <button class="primary">Log in</button>
     <p id="login-error" class="error"></p>
   </form>
 
   <main id="main" hidden>
-    <div class="bar">
-      <button id="sync" class="job">Sync Pi-hole and AdGuard...</button>
-      <button id="dns-check" class="job">Check local DNS</button>
-      <button id="dns-add" class="job">Add missing local DNS...</button>
-      <button id="logout" class="plain">Log out</button>
-    </div>
+    <header>
+      <div class="wrap top">
+        <h1 class="brand"><span class="logo" aria-hidden="true"></span>DNS list manager</h1>
+        <button id="logout" class="ghost">Log out</button>
+      </div>
+      <nav id="tabs" class="wrap">
+        <button data-tab="dashboard" class="active">Dashboard</button>
+        <button data-tab="allow">Allowed</button>
+        <button data-tab="deny">Denied</button>
+        <button data-tab="history">History</button>
+      </nav>
+    </header>
 
-    <nav id="tabs">
-      <button data-tab="add" class="active">Add to allow / deny</button>
-      <button data-tab="allow">Allowed</button>
-      <button data-tab="deny">Denied</button>
-      <button data-tab="history">History</button>
-    </nav>
-
-    <section id="tab-add">
-      <form id="apply">
-        <label for="site">Website</label>
-        <input id="site" type="text" placeholder="example.com" autocapitalize="off" autocomplete="off" spellcheck="false">
-        <div class="choices">
-          <label><input type="radio" name="action" value="block" checked> Deny (block)</label>
-          <label><input type="radio" name="action" value="allow"> Allow</label>
-          <label><input type="radio" name="action" value="remove"> Remove from lists</label>
-        </div>
-        <div class="choices">
-          <label><input type="checkbox" name="server" value="Pi-hole" checked> Pi-hole</label>
-          <label><input type="checkbox" name="server" value="AdGuard" checked> AdGuard</label>
-        </div>
-        <p id="preview"></p>
-        <button class="job">Apply</button>
-      </form>
-    </section>
-
-    <section id="tab-list" hidden>
+    <div class="wrap content">
       <div class="bar">
-        <input id="filter" type="search" placeholder="Filter domains">
-        <button id="refresh" class="job">Refresh</button>
-        <span id="count"></span>
+        <button id="sync" class="job primary">Sync Pi-hole and AdGuard...</button>
+        <button id="dns-check" class="job">Check local DNS</button>
+        <button id="dns-add" class="job">Add missing local DNS...</button>
       </div>
-      <div class="scroll">
-        <table>
-          <thead><tr><th>Domain</th><th>Pi-hole</th><th>AdGuard</th></tr></thead>
-          <tbody id="list-rows"></tbody>
-        </table>
-      </div>
-    </section>
 
-    <section id="tab-history" hidden>
-      <p id="history-count"></p>
-      <div class="scroll">
-        <table>
-          <thead><tr><th>Time</th><th>Change</th><th>List</th><th>Domain</th><th>Server</th><th>By</th></tr></thead>
-          <tbody id="history-rows"></tbody>
-        </table>
-      </div>
-    </section>
+      <section id="tab-dashboard">
+        <div class="section-head">
+          <h2>DNS requests</h2>
+          <button id="stats-refresh" class="ghost">Refresh</button>
+        </div>
+        <div id="stats" class="stats" aria-live="polite"></div>
 
-    <pre id="log" aria-live="polite"></pre>
+        <div class="card">
+        <h2>Add or block a website</h2>
+        <form id="apply" class="body">
+          <label for="site">Website or URL</label>
+          <input id="site" type="text" placeholder="example.com" autocapitalize="off" autocomplete="off" spellcheck="false">
+          <fieldset>
+            <legend>Action</legend>
+            <div class="segmented">
+              <label class="deny"><input type="radio" name="action" value="block" checked><span>Deny (block)</span></label>
+              <label class="allow"><input type="radio" name="action" value="allow"><span>Allow</span></label>
+              <label class="remove"><input type="radio" name="action" value="remove"><span>Remove from lists</span></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Servers</legend>
+            <div class="choices">
+              <label><input type="checkbox" name="server" value="Pi-hole" checked> Pi-hole</label>
+              <label><input type="checkbox" name="server" value="AdGuard" checked> AdGuard</label>
+            </div>
+          </fieldset>
+          <p id="preview"></p>
+          <button class="job primary wide">Apply</button>
+        </form>
+        </div>
+      </section>
+
+      <section id="tab-list" class="card" hidden>
+        <div class="toolbar">
+          <input id="filter" type="search" placeholder="Filter domains" aria-label="Filter domains">
+          <button id="refresh" class="job">Refresh</button>
+          <span id="count" class="muted"></span>
+        </div>
+        <div class="scroll">
+          <table class="lists">
+            <thead><tr><th>Domain</th><th>Pi-hole</th><th>AdGuard</th></tr></thead>
+            <tbody id="list-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-history" class="card" hidden>
+        <div class="toolbar">
+          <span id="history-count" class="muted"></span>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Time</th><th>Change</th><th>List</th><th>Domain</th><th>Server</th><th>By</th></tr></thead>
+            <tbody id="history-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="card">
+        <h2 class="log-head">Activity log <button id="log-clear" class="ghost">Clear</button></h2>
+        <ol id="log" class="log" aria-live="polite"></ol>
+      </div>
+    </div>
   </main>
 
   <script src="/app.js"></script>

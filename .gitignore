@@ -8,6 +8,12 @@ config.json
 *.local.md
 *.local.yaml
 
+# Certificates and keys
+*.crt
+*.cer
+*.pem
+*.key
+
 # Data created at run time (your lists and history)
 backups/
 history.jsonl

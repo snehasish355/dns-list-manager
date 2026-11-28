@@ -39,6 +39,8 @@ restart the desktop app. The web app picks up changes without a restart.
 | `APP_PASSWORD` | web app | Its own login password, 8 characters or more |
 | `PIHOLE_URL`, `ADGUARD_URL` | optional | Only if the addresses differ from the defaults |
 | `LOCAL_RECORDS` | optional | Local names both servers must hold: `name=address`, comma separated |
+| `CA_CERT` | HTTPS with your own CA | The CA certificate file, relative to the settings folder |
+| `TLS_CERT`, `TLS_KEY` | web app over HTTPS | Its own certificate and private key files |
 
 Format: `KEY=value`, one per line. Other keys are ignored.
 
@@ -47,13 +49,25 @@ environment variable, `config.json` (what the desktop window last used), the
 default. Passwords come from `.env`, the environment or the password box, and are
 never written to disk by the apps.
 
+### HTTPS
+
+If your servers use `https://` with a certificate from your own certificate
+authority, the apps report `CERTIFICATE_VERIFY_FAILED` even when your browser
+accepts it, because Python keeps its own list of trusted authorities. Copy the CA
+certificate (the public `.crt` or `.pem`, never a key) into the project or data
+folder and set `CA_CERT=home-ca.crt`. Use an address that the server certificate
+lists.
+
 ## What you can do
 
-Both apps have the same tabs and buttons.
+Both apps have the same tabs and buttons. In the web app, the first tab is a
+**Dashboard**: a pie chart for each server showing requests received and blocked,
+with the add or block form below. The period is the last 24 hours for Pi-hole,
+and the statistics period set in AdGuard Home.
 
 | Tab or button | What it does |
 |---------------|--------------|
-| Add to allow / deny | Add a website to one list on both servers, or remove it from both |
+| Dashboard (web), Add to allow / deny (desktop) | Add a website to one list on both servers, or remove it from both |
 | Allowed, Denied | Every entry on those lists, with a column per server |
 | History | What was added or removed here, when, on which server and by what |
 | Sync Pi-hole and AdGuard | Add to each server what only the other has, after you confirm |
@@ -153,7 +167,8 @@ The last one needs Bash (Git Bash on Windows).
 
 - `.env` holds passwords in plain text. Do not share or commit it. `.gitignore`
   and `.dockerignore` keep it out of Git and the Docker image.
-- The default addresses use HTTP, so logins cross your network unencrypted.
+- The default addresses use HTTP, so logins cross your network unencrypted. Use
+  [HTTPS](#https) if your servers offer it.
 - Anyone with the web app's password can change your DNS lists. Do not expose it
   to the internet.
 

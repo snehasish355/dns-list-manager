@@ -1,6 +1,6 @@
 # DNS list manager as a container (built for TrueNAS SCALE Apps, works on any Docker host).
 #
-#   docker build -t dns-list-manager:1.0 .
+#   docker build -t dns-list-manager:1.2 .
 #
 # Logins (.env), history and backups live in /data. Mount a folder there. See deploy/DEPLOY-TRUENAS.md.
 FROM python:3.12-slim
@@ -34,6 +34,6 @@ VOLUME ["/data"]
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=6s --start-period=10s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)" || exit 1
+  CMD python web.py --health || exit 1
 
 CMD ["python", "web.py"]

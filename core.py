@@ -197,6 +197,9 @@ SETTING_DEFAULTS = {
     "ADGUARD_PASSWORD": "",
     "APP_PASSWORD": "",  # login for the web version
     "LOCAL_RECORDS": "",  # local names both servers must hold: name=address, ...
+    "CA_CERT": "",  # your own CA certificate file, if the servers use HTTPS with it
+    "TLS_CERT": "",  # web version: certificate and key files to serve HTTPS
+    "TLS_KEY": "",
 }
 
 
@@ -204,7 +207,8 @@ def load_settings(folder: Path) -> Dict[str, str]:
     """Settings for the desktop app, web app and tools.
 
     First match wins: <folder>/.env, environment variable, <folder>/config.json
-    (what the desktop window last used), built-in default.
+    (what the desktop window last used), built-in default. Relative file
+    paths (CA_CERT, TLS_CERT, TLS_KEY) start at <folder>.
     """
     env = load_env(Path(folder) / ".env")
     try:
@@ -218,7 +222,11 @@ def load_settings(folder: Path) -> Dict[str, str]:
         remembered = None if key.endswith("PASSWORD") else saved.get(key.lower())
         return env.get(key) or os.environ.get(key) or remembered or default
 
-    return {key: pick(key, default) for key, default in SETTING_DEFAULTS.items()}
+    settings = {key: pick(key, default) for key, default in SETTING_DEFAULTS.items()}
+    for key in ("CA_CERT", "TLS_CERT", "TLS_KEY"):
+        if settings[key]:
+            settings[key] = str(Path(folder) / settings[key])
+    return settings
 
 
 def _wildcard(domain: str) -> str:
@@ -300,16 +308,24 @@ def extract_domain(text: str) -> str:
     return host
 
 
+def _session(ca_cert: str) -> requests.Session:
+    """HTTP session. Certificates are always checked, against ca_cert if one is given."""
+    session = requests.Session()
+    if ca_cert:
+        session.verify = ca_cert
+    return session
+
+
 # --------------------------------------------------------------------------- #
 # Pi-hole (v6 REST API)
 # --------------------------------------------------------------------------- #
 class PiHole:
     name = "Pi-hole"
 
-    def __init__(self, base_url: str, password: str):
+    def __init__(self, base_url: str, password: str, ca_cert: str = ""):
         self.api = base_url.rstrip("/") + "/api"
         self.password = password
-        self.s = requests.Session()
+        self.s = _session(ca_cert)
 
     def _login(self):
         r = self.s.post(f"{self.api}/auth", json={"password": self.password}, timeout=TIMEOUT)
@@ -330,6 +346,18 @@ class PiHole:
         except requests.RequestException:
             pass
         self.s.headers.pop("sid", None)
+
+    # ---- query statistics ------------------------------------------------ #
+    def read_stats(self) -> dict:
+        """DNS requests received and blocked."""
+        self._login()
+        try:
+            r = self.s.get(f"{self.api}/stats/summary", timeout=TIMEOUT)
+            r.raise_for_status()
+            queries = r.json()["queries"]
+            return {"total": queries["total"], "blocked": queries["blocked"], "period": "last 24 hours"}
+        finally:
+            self._logout()
 
     # ---- local DNS records (dns.hosts) ----------------------------------- #
     def read_local(self) -> Tuple[Records, Notes]:
@@ -465,9 +493,9 @@ class PiHole:
 class AdGuard:
     name = "AdGuard"
 
-    def __init__(self, base_url: str, user: str, password: str):
+    def __init__(self, base_url: str, user: str, password: str, ca_cert: str = ""):
         self.base = base_url.rstrip("/")
-        self.s = requests.Session()
+        self.s = _session(ca_cert)
         self.s.auth = (user, password)
 
     def _get(self, path: str):
@@ -479,6 +507,22 @@ class AdGuard:
 
     def _user_rules(self) -> List[str]:
         return list(self._get("/control/filtering/status").get("user_rules") or [])
+
+    # ---- query statistics ------------------------------------------------ #
+    def read_stats(self) -> dict:
+        """DNS requests received and blocked, over the period AdGuard is set to keep."""
+        data = self._get("/control/stats")
+        # Safe search rewrites a request instead of blocking it, so it is not counted.
+        kinds = ("num_blocked_filtering", "num_replaced_safebrowsing", "num_replaced_parental")
+        count = len(data.get("dns_queries") or [])  # one value per hour or day
+        unit = data.get("time_units") or "hours"
+        if count == 1:
+            unit = unit.rstrip("s")
+        return {
+            "total": data["num_dns_queries"],
+            "blocked": sum(data.get(kind, 0) for kind in kinds),
+            "period": f"last {count} {unit}" if count else "",
+        }
 
     # ---- local DNS records (DNS rewrites) -------------------------------- #
     @staticmethod
@@ -600,8 +644,10 @@ class AdGuard:
 def make_targets(settings: Dict[str, str]) -> Tuple[PiHole, AdGuard]:
     """Clients for both servers from load_settings()."""
     return (
-        PiHole(settings["PIHOLE_URL"], settings["PIHOLE_PASSWORD"]),
-        AdGuard(settings["ADGUARD_URL"], settings["ADGUARD_USER"], settings["ADGUARD_PASSWORD"]),
+        PiHole(settings["PIHOLE_URL"], settings["PIHOLE_PASSWORD"], settings["CA_CERT"]),
+        AdGuard(
+            settings["ADGUARD_URL"], settings["ADGUARD_USER"], settings["ADGUARD_PASSWORD"], settings["CA_CERT"]
+        ),
     )
 
 

@@ -9,8 +9,8 @@ and time zone.
 First build the image on the PC (Docker Desktop running), in the project folder:
 
 ```
-docker build --platform linux/amd64 -t dns-list-manager:1.0 .
-docker save dns-list-manager:1.0 -o dns-list-manager-1.0.tar
+docker build --platform linux/amd64 -t dns-list-manager:1.2 .
+docker save dns-list-manager:1.2 -o dns-list-manager-1.2.tar
 ```
 
 ## 1. Make the data folder
@@ -39,7 +39,7 @@ Do not share this folder over SMB or NFS. It will hold your DNS passwords.
 In Windows Explorer open `\\<nas>\<share>\dns-list-manager` and drag in:
 
 ```
-dns-list-manager-1.0.tar
+dns-list-manager-1.2.tar
 deploy\truenas-app.yaml
 ```
 
@@ -48,13 +48,13 @@ deploy\truenas-app.yaml
 **System > Shell** on the NAS:
 
 ```
-sha256sum /mnt/tank/<share>/dns-list-manager/dns-list-manager-1.0.tar
-sudo docker load -i /mnt/tank/<share>/dns-list-manager/dns-list-manager-1.0.tar
+sha256sum /mnt/tank/<share>/dns-list-manager/dns-list-manager-1.2.tar
+sudo docker load -i /mnt/tank/<share>/dns-list-manager/dns-list-manager-1.2.tar
 sudo docker images | grep dns-list
 ```
 
-The first command must print the same value as `certutil -hashfile dns-list-manager-1.0.tar SHA256`
-on the PC. A different value means the copy is incomplete. The last command must show `dns-list-manager   1.0`.
+The first command must print the same value as `certutil -hashfile dns-list-manager-1.2.tar SHA256`
+on the PC. A different value means the copy is incomplete. The last command must show `dns-list-manager   1.2`.
 
 ## 4. Create the logins file
 
@@ -72,6 +72,7 @@ ADGUARD_PASSWORD=
 PIHOLE_URL=
 ADGUARD_URL=
 LOCAL_RECORDS=
+CA_CERT=
 ```
 
 - `APP_PASSWORD` is **new**: the password for this web page, 8 characters or more. Do not reuse the
@@ -80,6 +81,8 @@ LOCAL_RECORDS=
 - The `SSH_...` lines on the PC are not needed here.
 - `PIHOLE_URL` and `ADGUARD_URL` are the addresses of your two servers, such as `http://192.0.2.2`.
 - `LOCAL_RECORDS` (`name=address,...`) lists names the local DNS check requires. It may stay empty.
+- `CA_CERT` is only for `https://` addresses with your own certificate authority. Copy the public CA
+  certificate into this data folder and give its file name, such as `home-ca.crt`. Never copy a key.
 - No quotes or spaces around `=`.
 
 The file takes the folder's permissions from step 1, so do not run `chown` or `chmod` on it.
@@ -100,7 +103,7 @@ x-portals:
     path: /
 services:
   dns-list-manager:
-    image: dns-list-manager:1.0
+    image: dns-list-manager:1.2
     pull_policy: never
     restart: unless-stopped
     user: "568:568"
@@ -111,7 +114,7 @@ services:
     volumes:
       - /mnt/tank/apps/dns-list-manager/data:/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+      test: ["CMD", "python", "/srv/web.py", "--health"]
       interval: 30s
       timeout: 6s
       retries: 3
@@ -128,10 +131,31 @@ Wait until the app shows **Running**.
 
 None of these change anything. After they work, you can delete the `.tar` from the share.
 
+## HTTPS (optional)
+
+The app can serve HTTPS itself. You need a certificate that lists the address you open (the NAS name or IP),
+and its private key. This needs image version `1.1` or newer.
+
+1. Put both files in the data folder, for example `web.crt` and `web.key`. Do not share the key.
+2. Add to the `.env` in that folder:
+
+   ```
+   TLS_CERT=web.crt
+   TLS_KEY=web.key
+   ```
+
+3. **Apps > dns-list-manager > Edit**: under `x-portals` change `scheme: http` to `scheme: https`, then Save.
+4. Open `https://<nas-ip>:9081`. A certificate from your own authority is trusted only on devices where that
+   authority is installed.
+
+From version `1.2`, an `http://` address on that port is redirected to `https://`, so old bookmarks and
+a **Web UI** button that still says `http` keep working. Nothing else is served over plain HTTP. In
+`1.1`, `http://` does not answer at all.
+
 ## Safety
 
 - Anyone with the app password can change your DNS lists.
-- The page and the DNS logins use plain HTTP on your network.
+- Without [HTTPS](#https-optional) the page uses plain HTTP on your network.
 - Do **not** forward port 9081 to the internet. Away from home, use Tailscale.
 
 ## Update to a new version
@@ -139,12 +163,12 @@ None of these change anything. After they work, you can delete the `.tar` from t
 On the PC (Docker Desktop running), in the project folder, with the next number:
 
 ```
-docker build --platform linux/amd64 -t dns-list-manager:1.1 .
-docker save dns-list-manager:1.1 -o dns-list-manager-1.1.tar
+docker build --platform linux/amd64 -t dns-list-manager:1.3 .
+docker save dns-list-manager:1.3 -o dns-list-manager-1.3.tar
 ```
 
 Repeat steps 2 and 3 with the new file, then **Apps > dns-list-manager > Edit**, change the image to
-`dns-list-manager:1.1` and Save. Your data stays. To go back, put `1.0` in again.
+`dns-list-manager:1.3` and Save. Your data stays. To go back, put `1.2` in again.
 
 ## Backup, clean list and restore
 
@@ -169,6 +193,7 @@ The web app keeps its own history in the data folder, separate from the PC's.
 | Log says `Set APP_PASSWORD` | `.env` is missing, or the password is under 8 characters. Fix it and restart the app. |
 | `FAILED` login for Pi-hole or AdGuard | Wrong value in `.env`. Edit it; no restart needed. |
 | Connection errors to a server | Check `PIHOLE_URL` and `ADGUARD_URL` in the data folder's `.env`. |
+| `CERTIFICATE_VERIFY_FAILED` | Your servers use your own CA. Set `CA_CERT` (see step 4). |
 | Image not found | Step 3 was not done, or the tag differs from `docker images`. |
 | Port already in use | Change `9081` in both places in the YAML. |
 | Locked out after wrong passwords | Wait one minute. |

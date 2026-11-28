@@ -258,10 +258,12 @@ class App(ttk.Frame):
 
     def targets(self) -> list:
         targets = []
+        ca_cert = self.settings.get("CA_CERT", "")
         if self.use_ph.get():
-            targets.append(PiHole(self.ph_url.get().strip(), self.ph_pw.get()))
+            targets.append(PiHole(self.ph_url.get().strip(), self.ph_pw.get(), ca_cert))
         if self.use_ag.get():
-            targets.append(AdGuard(self.ag_url.get().strip(), self.ag_user.get().strip(), self.ag_pw.get()))
+            user = self.ag_user.get().strip()
+            targets.append(AdGuard(self.ag_url.get().strip(), user, self.ag_pw.get(), ca_cert))
         if not targets:
             self.say("Error: tick Pi-hole and/or AdGuard.")
         return targets

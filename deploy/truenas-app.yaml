@@ -4,13 +4,13 @@
 # No addresses or passwords here: they go in the .env file inside the data folder (see DEPLOY-TRUENAS.md).
 x-portals:                                 # gives the app a "Web UI" button on the TrueNAS Apps page
   - name: Web UI
-    scheme: http
+    scheme: http                           # https if you set TLS_CERT (see DEPLOY-TRUENAS.md)
     host: 0.0.0.0                          # TrueNAS replaces this with the address you use to open TrueNAS itself
     port: 9081                             # the left side of "9081:8000" below
     path: /
 services:
   dns-list-manager:
-    image: dns-list-manager:1.0            # the image you built / loaded (see DEPLOY-TRUENAS.md, step 2)
+    image: dns-list-manager:1.2            # the image you built / loaded (see DEPLOY-TRUENAS.md, step 2)
     pull_policy: never                     # it exists only on this NAS, so never try to download it
     restart: unless-stopped
     user: "568:568"                        # TrueNAS "apps" user; it needs Modify access to the data folder
@@ -18,11 +18,11 @@ services:
       - "9081:8000"                        # open http://<NAS-IP>:9081
     environment:
       TZ: Etc/UTC                        # your time zone
-      # DNS_SECURE_COOKIES: "1"            # only when you open the app through https (reverse proxy, Tailscale serve)
+      # DNS_SECURE_COOKIES: "1"            # only behind an https reverse proxy; not needed with TLS_CERT
     volumes:
       - /mnt/tank/apps/dns-list-manager/data:/data     # .env, history, backups
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+      test: ["CMD", "python", "/srv/web.py", "--health"]
       interval: 30s
       timeout: 6s
       retries: 3

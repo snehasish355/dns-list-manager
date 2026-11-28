@@ -1,12 +1,61 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 let lists = null;
-let tab = "add";
+let tab = "dashboard";
 let busy = false;
 
+// ---- activity log -----------------------------------------------------------
+// One entry per message. "--- title ---" starts an action, and indented lines
+// belong to the entry above them.
+const ICONS = { ok: "✓", warn: "!", error: "✕", info: "i" };
+const TAGS = { ok: "good", missing: "bad", different: "warn", review: "warn" };
+
+function kindOf(text) {
+  if (/\bFAILED\b/.test(text)) return "error";
+  if (/\bWARNING\b|will not be|could not|Differences between .*: [1-9]/i.test(text)) return "warn";
+  if (/\b(added|removed)\b/.test(text)) return "ok";
+  return "info";
+}
+
+function logEntry(line) {
+  const heading = line.match(/^--- (.*) ---$/);
+  if (heading) {
+    const item = make("li", "log-title");
+    item.append(make("span", "", heading[1].charAt(0).toUpperCase() + heading[1].slice(1)));
+    item.append(make("time", "", new Date().toLocaleTimeString()));
+    return item;
+  }
+  const kind = kindOf(line);
+  const item = make("li", `log-entry is-${kind}`);
+  const icon = make("span", "log-icon", ICONS[kind]);
+  icon.title = kind === "ok" ? "done" : kind;
+  const body = make("div", "log-body");
+  const message = make("div", "log-message");
+  const from = line.match(/^(Pi-hole|AdGuard): (.*)$/);
+  if (from) message.append(make("span", "chip", from[1]));
+  message.append(from ? from[2] : line);
+  body.append(message);
+  item.append(icon, body, make("time", "", new Date().toLocaleTimeString()));
+  return item;
+}
+
+function logDetail(entry, line) {
+  const detail = make("div", "log-detail");
+  const tagged = line.trim().match(/^\[(ok|missing|different|review)\] (.*)$/);
+  if (tagged) detail.append(make("span", `badge ${TAGS[tagged[1]]}`, tagged[1]), ` ${tagged[2]}`);
+  else detail.textContent = line.trim();
+  entry.querySelector(".log-body").append(detail);
+}
+
 function say(text) {
-  $("log").textContent += text + "\n";
-  $("log").scrollTop = $("log").scrollHeight;
+  const log = $("log");
+  for (const line of String(text).split("\n")) {
+    if (!line.trim()) continue;
+    const last = log.lastElementChild;
+    if (/^\s/.test(line) && last?.classList.contains("log-entry")) logDetail(last, line);
+    else log.append(logEntry(line.trim()));
+  }
+  log.scrollTop = log.scrollHeight;
 }
 
 function showLogin(on) {
@@ -43,12 +92,25 @@ async function run(job) {
   }
 }
 
+// Table cells with exactly these words are shown as coloured badges.
+const BADGES = new Map([
+  ["yes", "good"], ["exact only", "info"], ["disabled", "off"], ["other group", "off"], ["?", "warn"], ["-", "none"],
+  ["added", "good"], ["removed", "bad"], ["allow", "good"], ["deny", "bad"], ["local DNS", "info"],
+]);
+
 function fill(tbody, rows) {
   tbody.replaceChildren(...rows.map((cells) => {
     const tr = document.createElement("tr");
     for (const cell of cells) {
       const td = document.createElement("td");
-      td.textContent = cell;
+      if (BADGES.has(cell)) {
+        const badge = document.createElement("span");
+        badge.className = `badge ${BADGES.get(cell)}`;
+        badge.textContent = cell;
+        td.append(badge);
+      } else {
+        td.textContent = cell;
+      }
       tr.append(td);
     }
     return tr;
@@ -79,15 +141,105 @@ async function loadHistory() {
   $("history-count").textContent = `${changes.length} change(s) made with this web app, newest first.`;
 }
 
+// ---- dashboard: one pie per server, blocked against the rest ----------------
+function make(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+function svg(tag, attributes) {
+  const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+  return element;
+}
+
+const number = (value) => value.toLocaleString();
+const percent = (part, whole) => (whole ? `${((100 * part) / whole).toFixed(1)}%` : "0%");
+
+// Slices start at 12 o'clock and run clockwise. A single full slice is a circle.
+function pie(slices, total, label) {
+  const chart = svg("svg", { viewBox: "-102 -102 204 204", class: "pie", role: "img", "aria-label": label });
+  const shown = slices.filter((s) => s.value > 0);
+  if (!shown.length) chart.append(svg("circle", { r: 100, class: "slice empty" }));
+  let start = 0;
+  for (const s of shown) {
+    const end = start + s.value / total;
+    const point = (turn) => `${100 * Math.sin(2 * Math.PI * turn)} ${-100 * Math.cos(2 * Math.PI * turn)}`;
+    const shape = shown.length === 1
+      ? svg("circle", { r: 100, class: `slice ${s.kind}` })
+      : svg("path", {
+        d: `M 0 0 L ${point(start)} A 100 100 0 ${end - start > 0.5 ? 1 : 0} 1 ${point(end)} Z`,
+        class: `slice ${s.kind}`,
+      });
+    const tip = svg("title", {});
+    tip.textContent = `${s.name}: ${number(s.value)} (${percent(s.value, total)})`;
+    shape.append(tip);
+    chart.append(shape);
+    start = end;
+  }
+  return chart;
+}
+
+function statsCard(server) {
+  const card = make("article", "card stat");
+  const title = make("h2", "", server.name);
+  card.append(title);
+  const body = make("div", "stat-body");
+  card.append(body);
+  if (server.error) {
+    body.append(make("p", "error", `Could not read statistics: ${server.error}`));
+    return card;
+  }
+  if (server.period) title.append(make("span", "muted", server.period));
+  const { total, blocked } = server;
+  const slices = [
+    { kind: "blocked", name: "Blocked", value: blocked },
+    { kind: "passed", name: "Not blocked", value: Math.max(total - blocked, 0) },
+  ];
+  const figures = make("div", "figures");
+  figures.append(make("div", "total", number(total)), make("div", "muted", "requests received"));
+  const legend = make("ul", "legend");
+  for (const s of slices) {
+    const row = make("li");
+    row.append(
+      make("span", `swatch ${s.kind}`), make("span", "name", s.name),
+      make("strong", "", number(s.value)), make("span", "muted share", percent(s.value, total)),
+    );
+    legend.append(row);
+  }
+  figures.append(legend);
+  const label = `${server.name}: ${number(total)} requests, ${number(blocked)} blocked (${percent(blocked, total)})`;
+  body.append(pie(slices, total, label), figures);
+  return card;
+}
+
+let statsNumber = 0;
+async function loadStats() {
+  const mine = ++statsNumber;
+  const button = $("stats-refresh");
+  button.disabled = true;
+  if (!$("stats").childElementCount) $("stats").append(make("p", "muted", "Loading statistics..."));
+  try {
+    const { servers } = await api("/api/stats");
+    if (mine === statsNumber) $("stats").replaceChildren(...servers.map(statsCard));
+  } catch (e) {
+    if (mine === statsNumber) $("stats").replaceChildren(make("p", "error", `Could not load statistics: ${e.message}`));
+  } finally {
+    if (mine === statsNumber) button.disabled = false;
+  }
+}
+
 function selectTab(name) {
   tab = name;
   document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-  $("tab-add").hidden = name !== "add";
+  $("tab-dashboard").hidden = name !== "dashboard";
   $("tab-list").hidden = name !== "allow" && name !== "deny";
   $("tab-history").hidden = name !== "history";
   showLists();
   if (name === "history") run(loadHistory);
-  else if (name !== "add" && !lists) run(loadLists);
+  else if (name !== "dashboard" && !lists) run(loadLists);
 }
 
 function applyBody() {
@@ -127,6 +279,7 @@ $("login").addEventListener("submit", async (event) => {
     $("password").value = "";
     $("login-error").textContent = "";
     showLogin(false);
+    loadStats();
   } catch (e) {
     $("login-error").textContent = e.message;
   }
@@ -136,13 +289,21 @@ $("logout").addEventListener("click", async () => {
   await api("/api/logout", {}).catch(() => {});
   lists = null;
   $("log").textContent = "";
-  selectTab("add");
+  statsNumber++; // drop a reply that is still on its way
+  $("stats").replaceChildren();
+  $("stats-refresh").disabled = false;
+  selectTab("dashboard");
   showLogin(true);
 });
 
 $("tabs").addEventListener("click", (event) => {
-  if (event.target.dataset.tab) selectTab(event.target.dataset.tab);
+  const name = event.target.dataset.tab;
+  if (!name) return;
+  selectTab(name);
+  if (name === "dashboard") loadStats();
 });
+
+$("stats-refresh").addEventListener("click", loadStats);
 
 $("apply").addEventListener("input", updatePreview);
 
@@ -153,6 +314,8 @@ $("apply").addEventListener("submit", (event) => {
     lists = null;
   });
 });
+
+$("log-clear").addEventListener("click", () => $("log").replaceChildren());
 
 $("filter").addEventListener("input", showLists);
 
@@ -198,4 +361,9 @@ $("dns-add").addEventListener("click", () => run(async () => {
 }));
 
 updatePreview().catch(() => {});
-api("/api/history").then(() => showLogin(false)).catch(() => showLogin(true));
+api("/api/history")
+  .then(() => {
+    showLogin(false);
+    loadStats();
+  })
+  .catch(() => showLogin(true));

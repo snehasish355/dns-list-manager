@@ -1,17 +1,23 @@
 """Web version of DNS list manager, for TrueNAS or any Docker host.
 
 Settings come from <data folder>/.env or environment variables. APP_PASSWORD is required.
+With TLS_CERT and TLS_KEY it serves HTTPS. "web.py --health" checks a running server.
 """
 import hmac
 import json
 import os
+import re
 import secrets
+import socket
+import ssl
 import sys
 import threading
 import time
+import urllib.request
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlparse
 
 from core import (
@@ -48,6 +54,8 @@ MAX_BODY = 256 * 1024
 MAX_FAILURES = 5
 LOCK_SECONDS = 60
 MIN_PASSWORD = 8
+TLS_HANDSHAKE = b"\x16"  # first byte of every TLS connection
+HOST = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?")  # a Host header safe to repeat
 
 
 class ApiError(Exception):
@@ -134,6 +142,16 @@ def get_lists(state, body):
     }
 
 
+def get_stats(state, body):
+    servers = []
+    for t in state.targets():
+        try:
+            servers.append({"name": t.name, **t.read_stats()})
+        except Exception as e:  # show the other server even if this one fails
+            servers.append({"name": t.name, "error": str(e)})
+    return {"servers": servers}
+
+
 def get_history(state, body):
     return {"changes": read_history(state.history)[:500]}
 
@@ -213,6 +231,7 @@ def post_dns_add(state, body):
 
 ROUTES = {
     ("GET", "/api/lists"): get_lists,
+    ("GET", "/api/stats"): get_stats,
     ("GET", "/api/history"): get_history,
     ("GET", "/api/dns"): get_dns,
     ("POST", "/api/preview"): post_preview,
@@ -260,7 +279,8 @@ class Handler(BaseHTTPRequestHandler):
         return morsel.value if morsel else ""
 
     def cookie(self, value: str, age: int) -> str:
-        secure = "; Secure" if os.environ.get("DNS_SECURE_COOKIES") == "1" else ""
+        https = self.server.tls or os.environ.get("DNS_SECURE_COOKIES") == "1"
+        secure = "; Secure" if https else ""
         return f"{COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}{secure}"
 
     def read_body(self) -> dict:
@@ -322,14 +342,95 @@ class Handler(BaseHTTPRequestHandler):
         self.handle_request("POST")
 
 
-def make_server(data: Path, host: str, port: int) -> ThreadingHTTPServer:
-    handler = type("BoundHandler", (Handler,), {"state": State(data)})
-    return ThreadingHTTPServer((host, port), handler)
+class Redirect(BaseHTTPRequestHandler):
+    """Answers plain HTTP on the HTTPS port by sending the browser to https://.
+
+    Only page requests are redirected. A POST gets an error, so nobody logs in over plain HTTP.
+    """
+
+    timeout = Handler.timeout
+    server_version = Handler.server_version
+    sys_version = ""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        host = self.headers.get("Host", "")
+        if not HOST.fullmatch(host):
+            return self.send_error(400)
+        self.send_response(307)  # temporary, so browsers do not remember it if HTTPS is turned off
+        self.send_header("Location", f"https://{host}/{self.path.lstrip('/')}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_HEAD = do_GET
+
+
+class Server(ThreadingHTTPServer):
+    context: Optional[ssl.SSLContext] = None  # set to serve HTTPS
+
+    @property
+    def tls(self) -> bool:
+        return self.context is not None
+
+    def finish_request(self, request, client_address):
+        """Runs in the request's own thread, so a slow client blocks nobody."""
+        if not self.tls:
+            return super().finish_request(request, client_address)
+        request.settimeout(Handler.timeout)
+        first = request.recv(1, socket.MSG_PEEK)  # look without consuming it
+        if not first:
+            return
+        if first != TLS_HANDSHAKE:
+            return Redirect(request, client_address, self)
+        secure = self.context.wrap_socket(request, server_side=True)
+        try:
+            super().finish_request(secure, client_address)
+        finally:
+            self.shutdown_request(secure)
+
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, (ssl.SSLError, ConnectionError, TimeoutError)):
+            # for example a browser that rejects the certificate
+            print(f"Connection from {client_address[0]} dropped: {error}", file=sys.stderr, flush=True)
+        else:
+            super().handle_error(request, client_address)
+
+
+def make_server(data: Path, host: str, port: int) -> Server:
+    """HTTPS if TLS_CERT and TLS_KEY are set (plain HTTP is redirected), otherwise HTTP."""
+    state = State(data)
+    settings = state.settings()
+    cert, key = settings["TLS_CERT"], settings["TLS_KEY"]
+    if bool(cert) != bool(key):
+        raise ValueError("Set both TLS_CERT and TLS_KEY, or neither.")
+    context = None
+    if cert:  # load the files first, so a bad path fails before the port is opened
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key, password="")  # never stop to ask for a passphrase
+    server = Server((host, port), type("BoundHandler", (Handler,), {"state": state}))
+    server.context = context
+    return server
+
+
+def healthcheck(data: Path, port: int):
+    """Raises unless the server on this machine answers."""
+    scheme, context = "http", None
+    if load_settings(data)["TLS_CERT"]:
+        # Loopback only: the certificate names the host, not 127.0.0.1, so it is not verified here.
+        scheme, context = "https", ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    urllib.request.urlopen(f"{scheme}://127.0.0.1:{port}/healthz", timeout=4, context=context).close()
 
 
 def main():
     data = Path(os.environ.get("DNS_DATA") or ROOT)
     port = int(os.environ.get("DNS_PORT") or 8000)
+    if "--health" in sys.argv[1:]:
+        return healthcheck(data, port)
     try:
         probe = data / ".write-test"
         probe.write_text("ok", encoding="utf-8")
@@ -342,8 +443,12 @@ def main():
     for key in ("PIHOLE_PASSWORD", "ADGUARD_USER", "ADGUARD_PASSWORD"):
         if not settings[key]:
             print(f"Warning: {key} is not set in {data / '.env'}", flush=True)
-    server = make_server(data, os.environ.get("DNS_HOST") or "127.0.0.1", port)
-    print(f"DNS list manager listening on port {port}", flush=True)
+    try:
+        server = make_server(data, os.environ.get("DNS_HOST") or "127.0.0.1", port)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"CANNOT START: {e}\nCheck TLS_CERT and TLS_KEY, and that both files are readable.")
+    scheme = "https" if server.tls else "http"
+    print(f"DNS list manager listening on port {port} ({scheme})", flush=True)
     server.serve_forever()
 
 

@@ -1,4 +1,7 @@
 """Offline tests: the web version against the fake Pi-hole and AdGuard servers."""
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,6 +20,49 @@ PASSWORD = "correct-horse-battery"
 def serve(server):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{server.server_port}"
+
+
+def check_https():
+    """HTTPS with a throwaway certificate. Needs the openssl command."""
+    if not shutil.which("openssl"):
+        print("HTTPS test skipped: openssl not found")
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        data = Path(folder)
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-days", "2", "-subj", "/CN=test", "-addext", "subjectAltName=IP:127.0.0.1",
+             "-keyout", str(data / "web.key"), "-out", str(data / "web.crt")],
+            check=True, capture_output=True,
+        )
+        env = data / ".env"
+        env.write_text(f"APP_PASSWORD={PASSWORD}\nTLS_CERT=web.crt\n", encoding="utf-8")
+        try:
+            web.make_server(data, "127.0.0.1", 0)
+            raise SystemExit("started with a certificate but no key")
+        except ValueError:
+            pass
+        env.write_text(f"APP_PASSWORD={PASSWORD}\nTLS_CERT=web.crt\nTLS_KEY=web.key\n", encoding="utf-8")
+        server = web.make_server(data, "127.0.0.1", 0)
+        base = serve(server).replace("http://", "https://")
+        r = requests.post(base + "/api/login", json={"password": PASSWORD}, verify=str(data / "web.crt"), timeout=20)
+        assert r.ok and "Secure" in r.headers["Set-Cookie"], r.headers
+        web.healthcheck(data, server.server_port)
+
+        # plain HTTP on the same port is sent to https://, and nothing else is served over it
+        plain = base.replace("https://", "http://")
+        r = requests.get(plain + "/app.js?x=1", allow_redirects=False, timeout=20)
+        assert r.status_code == 307 and r.headers["Location"] == base + "/app.js?x=1" and not r.content, r.headers
+        assert requests.get(plain + "/", verify=str(data / "web.crt"), timeout=20).url == base + "/"
+        r = requests.post(plain + "/api/login", json={}, allow_redirects=False, timeout=20)
+        assert r.status_code == 501 and "Set-Cookie" not in r.headers, r.status_code
+        for host in ("evil.example/path", "user@evil.example", ""):
+            r = requests.get(plain + "/", headers={"Host": host}, allow_redirects=False, timeout=20)
+            assert r.status_code == 400 and "Location" not in r.headers, (host, r.status_code)
+        socket.create_connection(("127.0.0.1", server.server_port), timeout=20).close()  # says nothing
+        web.healthcheck(data, server.server_port)  # still serving
+        server.shutdown()
+        server.server_close()
 
 
 def main():
@@ -61,7 +107,8 @@ def main():
 
         r = post("/api/login", {"password": PASSWORD})
         cookie = r.headers["Set-Cookie"]
-        assert r.ok and "HttpOnly" in cookie and "SameSite=Strict" in cookie
+        assert r.ok and "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Secure" not in cookie
+        web.healthcheck(data, server.server_port)
 
         # cross-site and oversized requests are refused
         apply = {"site": "example.com", "action": "block", "servers": web.SERVERS}
@@ -69,6 +116,9 @@ def main():
         assert s.post(base + "/api/apply", data="site=example.com", timeout=20).status_code == 415
         assert post("/api/apply", {"site": "x" * web.MAX_BODY}).status_code in (413,)
         assert (fake.PH, fake.AG["rules"]) == before[:2]
+
+        stats = get("/api/stats").json()["servers"]
+        assert [(x["name"], x["total"], x["blocked"]) for x in stats] == [("Pi-hole", 200, 50), ("AdGuard", 80, 13)]
 
         lists = get("/api/lists").json()
         assert lists["allow"] == [["good.com", "exact only", "-"]] and lists["deny"] == [["bad.com", "-", "yes"]]
@@ -94,7 +144,7 @@ def main():
         found = get("/api/dns").json()
         assert found["missing"] and (fake.HOSTS, fake.REWRITES) == before[2:]
         wanted = [m for m in found["missing"] if m["server"] == "Pi-hole"]
-        fakes = [{"server": "Pi-hole", "name": "evil.lan", "ip": "10.0.0.9"}]
+        fakes = [{"server": "Pi-hole", "name": "evil.lan", "ip": "192.0.2.109"}]
         post("/api/dns/add", {"missing": wanted + fakes})
         assert fake.REWRITES == before[3] and len(fake.HOSTS) == len(before[2]) + len(wanted)
         assert not any("evil.lan" in line for line in fake.HOSTS)
@@ -116,6 +166,7 @@ def main():
             raise SystemExit("short password accepted")
         except web.ApiError:
             pass
+    check_https()
     print("ALL WEB TESTS PASSED")
 
 

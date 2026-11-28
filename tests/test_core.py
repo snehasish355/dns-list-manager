@@ -23,6 +23,7 @@ from core import (  # noqa: E402
     list_rows,
     load_env,
     load_settings,
+    make_targets,
     parse_input,
     parse_records,
     preview,
@@ -34,10 +35,10 @@ from core import (  # noqa: E402
 PH = {"allow": set(), "deny": set()}  # (kind, value)
 PH_OFF = set()  # values of disabled Pi-hole entries
 AG = {"rules": ["! my comment", "||keepme.com^"]}
-HOSTS = ["192.0.2.10 mynas", "10.0.0.5 other.lan"]
+HOSTS = ["192.0.2.10 mynas", "192.0.2.105 other.lan"]
 REWRITES = [
     {"domain": "mynas", "answer": "192.0.2.10"},
-    {"domain": "app.local", "answer": "10.9.9.9"},
+    {"domain": "app.local", "answer": "192.0.2.199"},
 ]
 
 
@@ -97,6 +98,13 @@ class Fake(BaseHTTPRequestHandler):
         self.send(404, {})
 
     def do_GET(self):
+        if self.path == "/api/stats/summary" and self.headers.get("sid") == "S1":
+            return self.send(200, {"queries": {"total": 200, "blocked": 50}})
+        if self.path == "/control/stats":
+            return self.send(200, {
+                "time_units": "hours", "dns_queries": [0] * 24, "num_dns_queries": 80, "num_blocked_filtering": 10,
+                "num_replaced_safebrowsing": 2, "num_replaced_parental": 1, "num_replaced_safesearch": 7,
+            })
         if self.path == "/control/filtering/status":
             if self.headers.get("Authorization") is None:
                 return self.send(401, {})
@@ -144,7 +152,7 @@ def main():
         "bücher.de": ("xn--bcher-kva.de", False),
     }.items():
         assert parse_input(text) == expected, (text, parse_input(text))
-    for bad in ("192.0.2.1", "192.168.1.5 nas.lan", "-bad.com", "a..com", "||example.com^$important",
+    for bad in ("192.0.2.1", "192.0.2.55 nas.lan", "-bad.com", "a..com", "||example.com^$important",
                 "^ads[0-9]+", "two words.com", "x" * 64 + ".com"):
         try:
             parse_input(bad)
@@ -179,10 +187,10 @@ def main():
     ph, ag = PiHole(base, "pw"), AdGuard(base, "u", "p")
 
     # AdGuard bare domains and hosts lines are exact denies, and Remove clears them
-    AG["rules"] = ["Example.com", "0.0.0.0 example.com other.com", "192.168.1.5 example.com", "! example.com"]
+    AG["rules"] = ["Example.com", "0.0.0.0 example.com other.com", "192.0.2.55 example.com", "! example.com"]
     assert Entry("deny", "example.com", "exact") in ag.read_lists()
     ag.apply("remove", "example.com")
-    assert AG["rules"] == ["0.0.0.0 other.com", "192.168.1.5 example.com", "! example.com"], AG["rules"]
+    assert AG["rules"] == ["0.0.0.0 other.com", "192.0.2.55 example.com", "! example.com"], AG["rules"]
     AG["rules"] = ["! my comment", "||keepme.com^"]
 
     # block: always a regex, on both servers
@@ -213,6 +221,10 @@ def main():
     assert not PH["deny"] and not PH["allow"]
     assert AG["rules"] == ["! my comment", "||keepme.com^"]
 
+    # query statistics: safe search rewrites do not count as blocked
+    assert ph.read_stats() == {"total": 200, "blocked": 50, "period": "last 24 hours"}
+    assert ag.read_stats() == {"total": 80, "blocked": 13, "period": "last 24 hours"}
+
     # wrong password
     try:
         PiHole(base, "nope").apply("block", "example.com")
@@ -225,7 +237,7 @@ def main():
     lines, missing = check_local([ph, ag], REQUIRED)
     report = "\n".join(lines)
     assert (HOSTS, REWRITES) == before
-    assert "[different] app.local" in report and "other.lan: Pi-hole 10.0.0.5 | AdGuard (none)" in report
+    assert "[different] app.local" in report and "other.lan: Pi-hole 192.0.2.105 | AdGuard (none)" in report
     assert [(t.name, n) for t, n, _ in missing] == [
         ("Pi-hole", "mynas.local"),
         ("Pi-hole", "app.local"),
@@ -277,8 +289,8 @@ def main():
         "@@|fine.com^",
         "||clash.com^",
         "0.0.0.0 hosts-block.com",
-        "192.168.1.5 nas.lan",
-        "||x.com^$client=1.2.3.4",
+        "192.0.2.55 nas.lan",
+        "||x.com^$client=192.0.2.44",
         "||app.local^$dnsrewrite=192.0.2.3",
     ]
     a, b = ph.read_lists(), ag.read_lists()
@@ -290,7 +302,7 @@ def main():
         Entry("allow", "fine.com", "exact"),
         Entry("deny", "clash.com", "subdomains"),
         Entry("deny", "hosts-block.com", "exact"),
-        Entry("deny", "||x.com^$client=1.2.3.4", "pattern"),
+        Entry("deny", "||x.com^$client=192.0.2.44", "pattern"),
     }, b
     rows = list_rows({"Pi-hole": a, "AdGuard": None}, "allow", ["Pi-hole", "AdGuard"])
     assert ("good.com", "exact only", "?") in rows
@@ -368,8 +380,8 @@ def main():
             pass
         assert read_history(log)[0]["change"] == "removed" and not warnings
         HOSTS[:] = []
-        track([ph], "Local DNS", lambda: ph.add_local_record("a.lan", "10.0.0.1"), log, warnings.append, snapshot_local)
-        assert read_history(log)[0]["domain"] == "a.lan -> 10.0.0.1"
+        track([ph], "Local DNS", lambda: ph.add_local_record("a.lan", "192.0.2.101"), log, warnings.append, snapshot_local)
+        assert read_history(log)[0]["domain"] == "a.lan -> 192.0.2.101"
         track([PiHole(base, "nope")], "Apply", lambda: None, log, warnings.append)
         assert "history will not be recorded" in warnings[0]
 
@@ -394,8 +406,12 @@ def main():
             '{"pihole_url": "http://saved", "adguard_url": "http://saved-ag", "pihole_password": "no"}',
             encoding="utf-8",
         )
-        env.write_text("ADGUARD_URL=http://from-env\n", encoding="utf-8")
+        env.write_text("ADGUARD_URL=http://from-env\nCA_CERT=my-ca.crt\n", encoding="utf-8")
         settings = load_settings(Path(folder))
+        # a CA file is looked up in the settings folder, and both clients check against it
+        assert settings["CA_CERT"] == str(Path(folder) / "my-ca.crt")
+        assert all(t.s.verify == settings["CA_CERT"] for t in make_targets(settings))
+        assert all(t.s.verify is True for t in (PiHole(base, "pw"), AdGuard(base, "u", "p")))
         assert settings["ADGUARD_URL"] == "http://from-env" and settings["PIHOLE_URL"] == "http://saved"
         assert settings["PIHOLE_PASSWORD"] == "" and settings["APP_PASSWORD"] == ""
         assert load_settings(Path(folder) / "none")["PIHOLE_URL"] == SETTING_DEFAULTS["PIHOLE_URL"]
