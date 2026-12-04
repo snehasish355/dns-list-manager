@@ -121,7 +121,7 @@ def main():
         assert [(x["name"], x["total"], x["blocked"]) for x in stats] == [("Pi-hole", 200, 50), ("AdGuard", 80, 13)]
 
         lists = get("/api/lists").json()
-        assert lists["review"] == []
+        assert lists["review"] == [] and lists["review_deny"] == []
         assert lists["allow"] == [["good.com", "exact only", "-"]] and lists["deny"] == [["bad.com", "-", "yes"]]
         assert "example.com" in post("/api/preview", apply).json()["text"]
         assert post("/api/preview", {"site": "bad input", "action": "block"}).status_code == 400
@@ -141,6 +141,17 @@ def main():
 
         log = post("/api/apply", apply).json()["log"]
         assert ("regex", r"(\.|^)example\.com$") in fake.PH["deny"], log
+
+        # the "it was blocked" tick marks an allow entry, even a brand new one
+        ticked = {"site": "ticked.example.com", "action": "allow", "servers": web.SERVERS, "review": True}
+        log = post("/api/apply", ticked).json()["log"]
+        assert any("marked for review" in line for line in log), log
+        assert get("/api/lists").json()["review"] == ["ticked.example.com"]
+        post("/api/apply", {**ticked, "review": False})  # allowed again without the tick: checked
+        assert get("/api/lists").json()["review"] == []
+        log = post("/api/apply", {**ticked, "servers": ["AdGuard"]}).json()["log"]
+        assert any("not marked for review" in line for line in log), log
+        post("/api/apply", {**ticked, "action": "remove", "review": False})
 
         found = get("/api/dns").json()
         assert found["missing"] and (fake.HOSTS, fake.REWRITES) == before[2:]

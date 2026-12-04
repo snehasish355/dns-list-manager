@@ -94,9 +94,17 @@ Entries are always **regex rules covering the domain and its subdomains**.
 
 ### Entries to check
 
-An allowed domain whose Pi-hole comment starts with `review:` is highlighted in the web app's
-**Allowed** tab. It marks a domain that was unblocked from the logs and not yet checked by a person.
-Choose **Allow** for it on the Dashboard to keep it (the mark goes away), or **Remove from lists**.
+An entry whose Pi-hole comment starts with `review:` is highlighted in the web app's **Allowed** or
+**Denied** tab, until a person has checked it. Apply (web and desktop) adds the mark when a domain changes sides:
+
+- **Allow** a domain that was on your deny list or on a subscribed Pi-hole blocklist.
+- **Deny** a domain that was on your allow list.
+
+In the web app you can also tick **It was blocked** when allowing, which marks the entry in any case.
+
+Choose the same action again to keep the entry (the mark goes away), or **Remove from lists**. **Remove**
+followed by **Deny** does not count as a change of side. Marks are kept in Pi-hole only, so nothing is marked
+when Pi-hole is not ticked. A name blocked only through its alias (CNAME) is not detected.
 
 ### Reading the tables
 

@@ -130,14 +130,15 @@ function showLists() {
   }
   const wanted = $("filter").value.trim().toLowerCase();
   const rows = lists[tab].filter((row) => row[0].toLowerCase().includes(wanted));
-  // Entries unblocked from the logs are highlighted until someone has checked them.
-  const review = new Set(tab === "allow" ? lists.review : []);
+  // Entries that changed sides are highlighted until someone has checked them.
+  const review = new Set(tab === "allow" ? lists.review : lists.review_deny);
   // Marked rows come first, so they are not lost in a long list.
   rows.sort((a, b) => review.has(b[0]) - review.has(a[0]));
   fill($("list-rows"), rows, review);
   $("review-note").hidden = !review.size;
-  $("review-note").textContent = `${review.size} highlighted: allowed after being blocked. `
-    + "To keep one, choose Allow for it on the Dashboard; to undo, choose Remove from lists.";
+  const [before, choice] = tab === "allow" ? ["blocked", "Allow"] : ["allowed", "Deny"];
+  $("review-note").textContent = `${review.size} highlighted: ${before} before. `
+    + `To keep one, choose ${choice} for it on the Dashboard; to undo, choose Remove from lists.`;
   $("count").textContent = `${rows.length} of ${lists[tab].length} rows (your own lists only).`;
 }
 
@@ -259,7 +260,15 @@ function applyBody() {
     site: $("site").value,
     action: document.querySelector("input[name=action]:checked").value,
     servers: [...document.querySelectorAll("input[name=server]:checked")].map((i) => i.value),
+    review: $("review").checked,
   };
+}
+
+// The tick box only applies to Allow.
+function syncReview() {
+  const allow = document.querySelector("input[name=action]:checked").value === "allow";
+  $("review").disabled = !allow;
+  if (!allow) $("review").checked = false;
 }
 
 let previewNumber = 0;
@@ -317,12 +326,16 @@ $("tabs").addEventListener("click", (event) => {
 
 $("stats-refresh").addEventListener("click", loadStats);
 
-$("apply").addEventListener("input", updatePreview);
+$("apply").addEventListener("input", () => {
+  syncReview();
+  updatePreview();
+});
 
 $("apply").addEventListener("submit", (event) => {
   event.preventDefault();
   run(async () => {
     (await api("/api/apply", applyBody())).log.forEach(say);
+    $("review").checked = false; // never carried over to the next website
     lists = null;
   });
 });
@@ -372,6 +385,7 @@ $("dns-add").addEventListener("click", () => run(async () => {
   (await api("/api/dns/add", { missing: found.missing })).log.forEach(say);
 }));
 
+syncReview();
 updatePreview().catch(() => {});
 api("/api/history")
   .then(() => {

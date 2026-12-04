@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.request
+from datetime import date
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from core import (
+    REVIEW,
     AdGuard,
     Entry,
     PiHole,
@@ -128,12 +130,13 @@ def read_request(body) -> tuple:
 
 
 def get_lists(state, body):
-    found, errors, review = {}, [], []
+    found, errors, review, review_deny = {}, [], [], []
     for t in state.targets():
         try:
             found[t.name] = t.read_lists()
             if t.name == PiHole.name:  # review marks live in Pi-hole comments
                 review = t.read_review()
+                review_deny = t.read_review("deny")
         except Exception as e:
             errors.append(f"{t.name}: FAILED - {e}")
     return {
@@ -142,6 +145,7 @@ def get_lists(state, body):
         "deny": list_rows(found, "deny", SERVERS),
         "errors": errors,
         "review": review,
+        "review_deny": review_deny,
     }
 
 
@@ -170,10 +174,21 @@ def post_apply(state, body):
     if not targets:
         raise ApiError(400, "Tick Pi-hole and/or AdGuard.")
     log = [f"--- {action} {domain} ---"]
+    # "It was blocked" ticked: mark the entry even if the automatic check would not (alias blocks).
+    ticked = action == "allow" and body.get("review") is True
+    if ticked and not any(t.name == PiHole.name for t in targets):
+        log.append("WARNING - not marked for review: the mark is stored in Pi-hole, which is not ticked.")
+
+    def change(t):
+        if ticked and t.name == PiHole.name:
+            result = t.apply(action, domain, f"{REVIEW} {date.today()} was blocked")
+            return f"{result}, marked for review"
+        return t.apply(action, domain)
+
     with state.writes:
         for t in targets:
             try:
-                track([t], "Apply", lambda: log.append(f"{t.name}: {t.apply(action, domain)}"), state.history, log.append)
+                track([t], "Apply", lambda: log.append(f"{t.name}: {change(t)}"), state.history, log.append)
                 warning = leftover_warning(t.read_lists(), action, domain)
                 if warning:
                     log.append(f"{t.name}: WARNING - {warning}")

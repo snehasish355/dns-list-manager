@@ -37,6 +37,7 @@ PH = {"allow": set(), "deny": set()}  # (kind, value)
 PH_OFF = set()  # values of disabled Pi-hole entries
 PH_COMMENT = {}  # value -> comment
 AG = {"rules": ["! my comment", "||keepme.com^"]}
+GRAVITY = {"tracked.example.com"}  # names on a subscribed Pi-hole blocklist
 HOSTS = ["192.0.2.10 mynas", "192.0.2.105 other.lan"]
 REWRITES = [
     {"domain": "mynas", "answer": "192.0.2.10"},
@@ -102,6 +103,10 @@ class Fake(BaseHTTPRequestHandler):
         self.send(404, {})
 
     def do_GET(self):
+        if self.path.startswith("/api/search/") and self.headers.get("sid") == "S1":
+            name = unquote(self.path[len("/api/search/"):])
+            found = [{"domain": name, "type": "block"}] if name in GRAVITY else []
+            return self.send(200, {"search": {"gravity": found}})
         if self.path == "/api/stats/summary" and self.headers.get("sid") == "S1":
             return self.send(200, {"queries": {"total": 200, "blocked": 50}})
         if self.path == "/control/stats":
@@ -238,6 +243,25 @@ def main():
     ph.apply("allow", "video.example.com")
     assert ph.read_review() == [] and len(PH["allow"]) == 2
     PH["allow"] = set()
+
+    # a domain that changes sides is marked; choosing the same action again clears the mark
+    PH["allow"], PH["deny"] = set(), set()
+    assert "marked" not in ph.apply("block", "moved.example.com")
+    assert "marked for review" in ph.apply("allow", "moved.example.com")
+    assert ph.read_review() == ["moved.example.com"] and ph.read_review("deny") == []
+    assert "marked for review" in ph.apply("block", "moved.example.com")
+    assert ph.read_review() == [] and ph.read_review("deny") == ["moved.example.com"]
+    ph.apply("block", "moved.example.com")
+    assert ph.read_review("deny") == []
+
+    # allowing a name that a subscribed blocklist blocks is marked too; a new allow or deny is not
+    ph.apply("allow", "tracked.example.com")
+    ph.apply("allow", "fresh.example.com")
+    ph.apply("block", "new.example.com")
+    assert ph.read_review() == ["tracked.example.com"] and ph.read_review("deny") == []
+    ph.apply("allow", "tracked.example.com")
+    assert ph.read_review() == []
+    PH["allow"], PH["deny"] = set(), set()
 
     # wrong password
     try:

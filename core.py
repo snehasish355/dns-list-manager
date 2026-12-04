@@ -7,7 +7,7 @@ import ipaddress
 import json
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlparse, quote
@@ -16,7 +16,7 @@ import requests
 
 TIMEOUT = 10
 COMMENT = "dns-list-manager"
-# Pi-hole comment prefix: allowed after being blocked, still to be checked by a person.
+# Pi-hole comment prefix: moved from blocked to allowed or back, still to be checked by a person.
 REVIEW = "review:"
 
 Records = Dict[str, Set[str]]  # name -> answers
@@ -471,24 +471,59 @@ class PiHole:
         finally:
             self._logout()
 
-    def read_review(self) -> List[str]:
-        """Allowed domains still marked for a manual check."""
+    def read_review(self, typ: str = "allow") -> List[str]:
+        """Domains on the allow or deny list still marked for a manual check."""
         self._login()
         try:
             return sorted(
                 self._parse(item).domain
                 for item in self._domains()
-                if item["type"] == "allow" and (item.get("comment") or "").startswith(REVIEW)
+                if item["type"] == typ and (item.get("comment") or "").startswith(REVIEW)
             )
         finally:
             self._logout()
 
-    def apply(self, action: str, domain: str, comment: str = COMMENT) -> str:
-        """Allow, block or remove a domain. Applying it again replaces its comment."""
+    def _on_blocklist(self, domain: str) -> bool:
+        """Whether a subscribed list blocks the domain."""
+        r = self.s.get(f"{self.api}/search/{quote(domain, safe='')}", timeout=TIMEOUT)
+        r.raise_for_status()
+        types = {item.get("type") for item in r.json()["search"]["gravity"]}
+        return "block" in types and "allow" not in types
+
+    def _mark(self, action: str, domain: str, items: List[dict]) -> Tuple[str, str]:
+        """(comment, note for the log) for a new entry. A domain that changes sides is marked for review."""
+        had = set()
+        for item in items:
+            entry = self._parse(item)
+            if entry.domain == domain and entry.scope != "pattern" and item.get("enabled", True):
+                had.add(item["type"])
+        target, other = ("deny", "allow") if action == "block" else ("allow", "deny")
+        if target in had:  # applied again: the person has checked it
+            return COMMENT, ""
+        moved = other in had
+        if action == "allow" and not moved:
+            try:
+                moved = self._on_blocklist(domain)
+            except (requests.RequestException, KeyError, TypeError, ValueError):
+                return COMMENT, ", NOT checked against blocklists so not marked"
+        if not moved:
+            return COMMENT, ""
+        was = "allowed" if action == "block" else "blocked"
+        return f"{REVIEW} {date.today()} was {was}", ", marked for review"
+
+    def apply(self, action: str, domain: str, comment: Optional[str] = None) -> str:
+        """Allow, block or remove a domain. Applying it again replaces its comment.
+
+        Without a comment, a domain moving between blocked and allowed is marked for review.
+        """
         self._login()
         try:
+            items = self._domains()
+            note = ""
+            if comment is None and action != "remove":
+                comment, note = self._mark(action, domain, items)  # before the old entry goes
             # Clear this domain from both lists first (exact and subdomain forms).
-            for item in self._domains():
+            for item in items:
                 entry = self._parse(item)
                 if entry.domain == domain and entry.scope != "pattern":
                     self._delete(item["type"], item["kind"], item["domain"])
@@ -497,7 +532,7 @@ class PiHole:
             typ = "deny" if action == "block" else "allow"
             kind, value = self._entry(domain)
             result = self._add(typ, kind, value, comment)
-            return f"{domain} {result} ({typ} list)"
+            return f"{domain} {result} ({typ} list){note}"
         finally:
             self._logout()
 
