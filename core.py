@@ -18,6 +18,8 @@ TIMEOUT = 10
 COMMENT = "dns-list-manager"
 # Pi-hole comment prefix: moved from blocked to allowed or back, still to be checked by a person.
 REVIEW = "review:"
+# Lookups left out of troubleshooting: Pi-hole v6 blocks this on purpose (encrypted DNS discovery).
+IGNORED_LOOKUPS = {"_dns.resolver.arpa"}
 
 Records = Dict[str, Set[str]]  # name -> answers
 Notes = Dict[str, str]  # name -> why it needs a manual look
@@ -310,6 +312,12 @@ def extract_domain(text: str) -> str:
     return host
 
 
+def _timestamp(text: str) -> float:
+    """Seconds since 1970 from AdGuard's log time, which may have nanoseconds."""
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text).replace("Z", "+00:00")
+    return datetime.fromisoformat(text).timestamp()
+
+
 def _session(ca_cert: str) -> requests.Session:
     """HTTP session. Certificates are always checked, against ca_cert if one is given."""
     session = requests.Session()
@@ -348,6 +356,37 @@ class PiHole:
         except requests.RequestException:
             pass
         self.s.headers.pop("sid", None)
+
+    # ---- query log ------------------------------------------------------- #
+    def queries(self, since: float, until: float, client: str = "") -> List[dict]:
+        """Lookups in a time window, optionally for one device address."""
+        self._login()
+        try:
+            params = {"from": int(since), "until": int(until) + 1, "length": 20000}
+            if client:
+                params["client_ip"] = client
+            r = self.s.get(f"{self.api}/queries", params=params, timeout=TIMEOUT * 3)
+            r.raise_for_status()
+            found = []
+            for q in r.json()["queries"]:
+                who = q.get("client") or {}
+                if client and who.get("ip") != client:
+                    continue
+                status = q.get("status") or ""
+                reason = ""
+                if status.startswith("GRAVITY"):
+                    reason = "blocklist"
+                elif status.startswith(("REGEX", "DENYLIST")):
+                    reason = "your deny list"
+                elif status.startswith("EXTERNAL"):
+                    reason = "blocked upstream"
+                if reason and q.get("cname"):
+                    reason += f", through alias {q['cname']}"
+                found.append({"client": who.get("ip") or "", "client_name": who.get("name") or "",
+                              "name": q["domain"].lower(), "blocked": bool(reason), "reason": reason})
+            return found
+        finally:
+            self._logout()
 
     # ---- query statistics ------------------------------------------------ #
     def read_stats(self) -> dict:
@@ -558,6 +597,33 @@ class AdGuard:
     def _user_rules(self) -> List[str]:
         return list(self._get("/control/filtering/status").get("user_rules") or [])
 
+    # ---- query log ------------------------------------------------------- #
+    def queries(self, since: float, until: float, client: str = "") -> List[dict]:
+        """Lookups in a time window, optionally for one device address. The log is read newest first."""
+        found, older = [], ""
+        for _ in range(40):
+            path = f"/control/querylog?limit=500&older_than={quote(older)}"
+            data = self._get(path + (f"&search={quote(client)}" if client else ""))
+            rows = data.get("data") or []
+            for row in rows:
+                at = _timestamp(row["time"])
+                if at < since:
+                    return found
+                if at > until or (client and row.get("client") != client):
+                    continue
+                kind = row.get("reason") or ""
+                reason = ""
+                if kind.startswith("Filtered"):
+                    rules = ", ".join(r.get("text", "") for r in row.get("rules") or [])
+                    reason = rules or kind[len("Filtered") :]
+                found.append({"client": row.get("client") or "",
+                              "client_name": (row.get("client_info") or {}).get("name") or "",
+                              "name": row["question"]["name"].lower(), "blocked": bool(reason), "reason": reason})
+            older = data.get("oldest") or ""
+            if not rows or not older:
+                break
+        return found
+
     # ---- query statistics ------------------------------------------------ #
     def read_stats(self) -> dict:
         """DNS requests received and blocked, over the period AdGuard is set to keep."""
@@ -699,6 +765,53 @@ def make_targets(settings: Dict[str, str]) -> Tuple[PiHole, AdGuard]:
             settings["ADGUARD_URL"], settings["ADGUARD_USER"], settings["ADGUARD_PASSWORD"], settings["CA_CERT"]
         ),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Query logs: who is asking, and what was blocked for one device
+# --------------------------------------------------------------------------- #
+def _read_logs(targets, since: float, until: float, client: str = ""):
+    """({server: lookups}, [errors]). One server failing does not hide the other."""
+    logs, errors = {}, []
+    for t in targets:
+        try:
+            logs[t.name] = t.queries(since, until, client)
+        except Exception as exc:
+            errors.append(f"{t.name}: FAILED - {exc}")
+    return logs, errors
+
+
+def recent_clients(targets, since: float, until: float):
+    """([{ip, name, queries}], errors) for devices seen in the window, busiest first."""
+    logs, errors = _read_logs(targets, since, until)
+    found: Dict[str, dict] = {}
+    for rows in logs.values():
+        for q in rows:
+            if not _is_ip(q["client"]):
+                continue
+            item = found.setdefault(q["client"], {"ip": q["client"], "name": "", "queries": 0})
+            item["queries"] += 1
+            item["name"] = item["name"] or q["client_name"]
+    return sorted(found.values(), key=lambda c: -c["queries"]), errors
+
+
+def blocked_lookups(targets, client: str, since: float, until: float) -> dict:
+    """What was blocked for one device in the window, from both servers together."""
+    logs, errors = _read_logs(targets, since, until, client)
+    names: Dict[str, dict] = {}
+    for server, rows in logs.items():
+        for q in rows:
+            if not q["blocked"] or q["name"] in IGNORED_LOOKUPS:
+                continue
+            item = names.setdefault(q["name"], {"domain": q["name"], "servers": {}, "reasons": []})
+            item["servers"][server] = item["servers"].get(server, 0) + 1
+            if q["reason"] not in item["reasons"]:
+                item["reasons"].append(q["reason"])
+    return {
+        "rows": sorted(names.values(), key=lambda r: (-sum(r["servers"].values()), r["domain"])),
+        "queries": {server: len(rows) for server, rows in logs.items()},
+        "errors": errors,
+    }
 
 
 # --------------------------------------------------------------------------- #

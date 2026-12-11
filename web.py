@@ -4,6 +4,7 @@ Settings come from <data folder>/.env or environment variables. APP_PASSWORD is 
 With TLS_CERT and TLS_KEY it serves HTTPS. "web.py --health" checks a running server.
 """
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from core import (
     PiHole,
     add_records,
     apply_sync,
+    blocked_lookups,
     check_local,
     check_sync,
     leftover_warning,
@@ -38,6 +40,7 @@ from core import (
     parse_records,
     preview,
     read_history,
+    recent_clients,
     snapshot_local,
     track,
 )
@@ -56,6 +59,7 @@ MAX_BODY = 256 * 1024
 MAX_FAILURES = 5
 LOCK_SECONDS = 60
 MIN_PASSWORD = 8
+CLOCK_MARGIN = 5  # seconds the DNS servers' clocks may differ from ours
 TLS_HANDSHAKE = b"\x16"  # first byte of every TLS connection
 HOST = re.compile(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?")  # a Host header safe to repeat
 
@@ -159,6 +163,28 @@ def get_stats(state, body):
     return {"servers": servers}
 
 
+def get_clients(state, body):
+    now = time.time()
+    clients, errors = recent_clients(state.targets(), now - 15 * 60, now + CLOCK_MARGIN)
+    return {"clients": clients, "errors": errors}
+
+
+def post_troubleshoot_start(state, body):
+    return {"since": time.time()}
+
+
+def post_troubleshoot_result(state, body):
+    try:
+        client = str(ipaddress.ip_address(str(body.get("client", ""))))
+        since = float(body["since"])
+    except (KeyError, TypeError, ValueError):
+        raise ApiError(400, "Pick a device and press Start first.")
+    now = time.time()
+    if not now - 3600 <= since <= now:
+        raise ApiError(400, "That recording is too old. Press Start again.")
+    return blocked_lookups(state.targets(), client, since - CLOCK_MARGIN, now + CLOCK_MARGIN)
+
+
 def get_history(state, body):
     return {"changes": read_history(state.history)[:500]}
 
@@ -251,6 +277,9 @@ ROUTES = {
     ("GET", "/api/lists"): get_lists,
     ("GET", "/api/stats"): get_stats,
     ("GET", "/api/history"): get_history,
+    ("GET", "/api/clients"): get_clients,
+    ("POST", "/api/troubleshoot/start"): post_troubleshoot_start,
+    ("POST", "/api/troubleshoot/result"): post_troubleshoot_result,
     ("GET", "/api/dns"): get_dns,
     ("POST", "/api/preview"): post_preview,
     ("POST", "/api/apply"): post_apply,

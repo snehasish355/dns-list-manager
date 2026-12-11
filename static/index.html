@@ -28,6 +28,7 @@
         <button data-tab="allow">Allowed</button>
         <button data-tab="deny">Denied</button>
         <button data-tab="history">History</button>
+        <button data-tab="trouble">Troubleshoot</button>
       </nav>
     </header>
 
@@ -97,6 +98,23 @@
           <table>
             <thead><tr><th>Time</th><th>Change</th><th>List</th><th>Domain</th><th>Server</th><th>By</th></tr></thead>
             <tbody id="history-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-trouble" class="card" hidden>
+        <p class="hint">Pick the device, press Start, use the app that fails on it, then press Stop.</p>
+        <div class="toolbar">
+          <select id="t-client" aria-label="Device"></select>
+          <button id="t-reload" class="job">Reload devices</button>
+          <button id="t-start" class="job primary">Start</button>
+          <button id="t-stop" disabled>Stop</button>
+          <span id="t-status" class="muted" aria-live="polite"></span>
+        </div>
+        <div class="scroll">
+          <table class="trouble">
+            <thead><tr><th>Blocked name</th><th>Pi-hole</th><th>AdGuard</th><th>Blocked by</th><th>Action</th></tr></thead>
+            <tbody id="t-rows"></tbody>
           </table>
         </div>
       </section>

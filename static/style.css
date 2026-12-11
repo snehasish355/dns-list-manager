@@ -185,6 +185,17 @@ tr.review td:first-child { box-shadow: inset 4px 0 0 var(--amber); }
 .review-note { margin: 0; padding: 10px 20px; background: var(--amber-soft); color: var(--heading);
   border-bottom: 1px solid var(--line); }
 
+/* ---- troubleshoot ------------------------------------------------------- */
+.hint { margin: 0; padding: 12px 20px 0; color: var(--muted); }
+#tab-trouble .toolbar { padding-top: 10px; }
+select { font: inherit; max-width: 100%; padding: 7px 10px; background: var(--surface); color: var(--heading);
+  border: 1px solid var(--field); border-radius: 4px; }
+button.small { padding: 3px 10px; font-size: .85rem; }
+.trouble td:first-child, .trouble td.why { white-space: normal; overflow-wrap: anywhere; }
+.trouble td.why { color: var(--muted); font-size: .85rem; }
+.actions button + button { margin-left: 6px; }
+tr.kept td { opacity: .55; }
+
 /* ---- activity log ------------------------------------------------------- */
 .card h2.log-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px;
   padding-bottom: 8px; }

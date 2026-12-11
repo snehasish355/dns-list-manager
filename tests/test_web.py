@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from datetime import datetime, timezone
 from http.server import HTTPServer
 from pathlib import Path
 
@@ -152,6 +154,19 @@ def main():
         log = post("/api/apply", {**ticked, "servers": ["AdGuard"]}).json()["log"]
         assert any("not marked for review" in line for line in log), log
         post("/api/apply", {**ticked, "action": "remove", "review": False})
+
+        # troubleshoot: the fake logs are given the current time
+        now = time.time()
+        for row in fake.PH_LOG:
+            row["time"] = now
+        for row in fake.AG_LOG[:2]:
+            row["time"] = datetime.fromtimestamp(now, timezone.utc).isoformat()
+        assert get("/api/clients").json()["clients"][0]["ip"] == "192.0.2.50"
+        since = post("/api/troubleshoot/start", {}).json()["since"]
+        found = post("/api/troubleshoot/result", {"client": "192.0.2.50", "since": since}).json()
+        assert [r["domain"] for r in found["rows"]] == ["ads.example.com", "alias.example.com"], found
+        for bad in ({}, {"client": "phone", "since": since}, {"client": "192.0.2.50", "since": since - 7200}):
+            assert post("/api/troubleshoot/result", bad).status_code == 400, bad
 
         found = get("/api/dns").json()
         assert found["missing"] and (fake.HOSTS, fake.REWRITES) == before[2:]

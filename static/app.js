@@ -250,9 +250,12 @@ function selectTab(name) {
   $("tab-dashboard").hidden = name !== "dashboard";
   $("tab-list").hidden = name !== "allow" && name !== "deny";
   $("tab-history").hidden = name !== "history";
+  $("tab-trouble").hidden = name !== "trouble";
   showLists();
   if (name === "history") run(loadHistory);
-  else if (name !== "dashboard" && !lists) run(loadLists);
+  else if (name === "trouble") {
+    if (!$("t-client").options.length) run(loadClients);
+  } else if (name !== "dashboard" && !lists) run(loadLists);
 }
 
 function applyBody() {
@@ -312,6 +315,9 @@ $("logout").addEventListener("click", async () => {
   $("log").textContent = "";
   statsNumber++; // drop a reply that is still on its way
   $("stats").replaceChildren();
+  stopRecording();
+  $("t-rows").replaceChildren();
+  $("t-client").replaceChildren();
   $("stats-refresh").disabled = false;
   selectTab("dashboard");
   showLogin(true);
@@ -337,6 +343,108 @@ $("apply").addEventListener("submit", (event) => {
     (await api("/api/apply", applyBody())).log.forEach(say);
     $("review").checked = false; // never carried over to the next website
     lists = null;
+  });
+});
+
+// ---- troubleshoot: what gets blocked while one device uses an app ------------
+let recording = null; // { client, since, timer }
+
+async function loadClients() {
+  const { clients, errors } = await api("/api/clients");
+  errors.forEach(say);
+  const chosen = $("t-client").value;
+  $("t-client").replaceChildren(...clients.map((c) => {
+    const option = make("option", "", `${c.ip}${c.name ? ` (${c.name})` : ""} - ${number(c.queries)} lookups`);
+    option.value = c.ip;
+    return option;
+  }));
+  if (clients.some((c) => c.ip === chosen)) $("t-client").value = chosen;
+}
+
+function stopRecording() {
+  if (recording) clearInterval(recording.timer);
+  recording = null;
+  $("t-stop").disabled = true;
+  $("t-client").disabled = false;
+  $("t-start").disabled = false;
+  $("t-status").textContent = "";
+}
+
+function actionCell(row, tr) {
+  const cell = make("td", "actions");
+  const allow = make("button", "job primary small", "Allow on both");
+  const keep = make("button", "small", "Keep blocked");
+  allow.addEventListener("click", () => {
+    const question = `Allow ${row.domain} and its subdomains on Pi-hole and AdGuard?`;
+    if (!window.confirm(question)) return;
+    run(async () => {
+      const body = { site: row.domain, action: "allow", servers: ["Pi-hole", "AdGuard"], review: true };
+      const { log } = await api("/api/apply", body);
+      log.forEach(say);
+      lists = null;
+      const failed = log.some((line) => line.includes("FAILED"));
+      cell.replaceChildren(make("span", `badge ${failed ? "bad" : "good"}`, failed ? "check the log" : "allowed"));
+    });
+  });
+  keep.addEventListener("click", () => {
+    tr.classList.add("kept");
+    cell.replaceChildren(make("span", "badge off", "kept blocked"));
+  });
+  cell.append(allow, keep);
+  return cell;
+}
+
+function showBlocked(result) {
+  $("t-rows").replaceChildren(...result.rows.map((row) => {
+    const tr = document.createElement("tr");
+    tr.append(
+      make("td", "", row.domain),
+      make("td", "", String(row.servers["Pi-hole"] ?? "-")),
+      make("td", "", String(row.servers.AdGuard ?? "-")),
+      make("td", "why", row.reasons.join("; ")),
+    );
+    tr.append(actionCell(row, tr));
+    return tr;
+  }));
+}
+
+$("t-reload").addEventListener("click", () => run(loadClients));
+
+$("t-start").addEventListener("click", () => run(async () => {
+  const client = $("t-client").value;
+  if (!client) throw new Error("Pick a device first.");
+  const { since } = await api("/api/troubleshoot/start", {});
+  const began = Date.now();
+  $("t-rows").replaceChildren();
+  const tick = () => {
+    const seconds = Math.round((Date.now() - began) / 1000);
+    $("t-status").textContent = `Recording ${client}: use the app now (${seconds} s)`;
+  };
+  recording = { client, since, timer: setInterval(tick, 1000) };
+  tick();
+  say(`--- troubleshoot ${client} ---`);
+}).then(() => {
+  // run() enables every job button again, so set the recording state afterwards
+  if (recording) {
+    $("t-start").disabled = true;
+    $("t-client").disabled = true;
+    $("t-stop").disabled = false;
+  }
+}));
+
+$("t-stop").addEventListener("click", () => {
+  const { client, since } = recording;
+  stopRecording();
+  run(async () => {
+    $("t-status").textContent = "Reading both logs...";
+    const result = await api("/api/troubleshoot/result", { client, since });
+    result.errors.forEach(say);
+    showBlocked(result);
+    const seen = Object.entries(result.queries).map(([server, n]) => `${server} ${n}`).join(", ");
+    $("t-status").textContent = `${result.rows.length} blocked name(s). Lookups from ${client}: ${seen || "none"}.`;
+    if (!Object.values(result.queries).some(Boolean)) {
+      say("WARNING - no lookups from this device. It may be using other DNS, or the phone cached the answers.");
+    }
   });
 });
 

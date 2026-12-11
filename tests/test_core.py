@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import unquote
@@ -16,6 +17,7 @@ from core import (  # noqa: E402
     Entry,
     PiHole,
     add_records,
+    blocked_lookups,
     apply_sync,
     check_local,
     check_sync,
@@ -29,6 +31,7 @@ from core import (  # noqa: E402
     parse_records,
     preview,
     read_history,
+    recent_clients,
     snapshot_local,
     track,
 )
@@ -39,6 +42,29 @@ PH_COMMENT = {}  # value -> comment
 AG = {"rules": ["! my comment", "||keepme.com^"]}
 GRAVITY = {"tracked.example.com"}  # names on a subscribed Pi-hole blocklist
 HOSTS = ["192.0.2.10 mynas", "192.0.2.105 other.lan"]
+LOG_TIME = 1_700_000_000  # time of the lookups in the fake query logs
+PH_LOG = [
+    {"time": LOG_TIME, "domain": name, "status": status, "cname": alias, "client": {"ip": ip, "name": ""}}
+    for name, status, alias, ip in (
+        ("ads.example.com", "GRAVITY", None, "192.0.2.50"),
+        ("alias.example.com", "GRAVITY_CNAME", "x.example.net", "192.0.2.50"),
+        ("fine.example.com", "FORWARDED", None, "192.0.2.50"),
+        ("_dns.resolver.arpa", "SPECIAL_DOMAIN", None, "192.0.2.50"),
+        ("other.example.com", "GRAVITY", None, "192.0.2.51"),
+    )
+]
+AG_LOG = [
+    {
+        "time": datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z"),
+        "client": ip, "client_info": {"name": "phone"}, "question": {"name": name}, "reason": reason,
+        "rules": [{"text": f"||{name}^"}] if reason.startswith("Filtered") else [],
+    }
+    for at, name, reason, ip in (  # newest first, as AdGuard returns them
+        (LOG_TIME, "ads.example.com", "FilteredBlackList", "192.0.2.50"),
+        (LOG_TIME, "pass.example.com", "NotFilteredNotFound", "192.0.2.50"),
+        (LOG_TIME - 3600, "old.example.com", "FilteredBlackList", "192.0.2.50"),
+    )
+]
 REWRITES = [
     {"domain": "mynas", "answer": "192.0.2.10"},
     {"domain": "app.local", "answer": "192.0.2.199"},
@@ -109,6 +135,10 @@ class Fake(BaseHTTPRequestHandler):
             return self.send(200, {"search": {"gravity": found}})
         if self.path == "/api/stats/summary" and self.headers.get("sid") == "S1":
             return self.send(200, {"queries": {"total": 200, "blocked": 50}})
+        if self.path.startswith("/api/queries") and self.headers.get("sid") == "S1":
+            return self.send(200, {"queries": PH_LOG})
+        if self.path.startswith("/control/querylog"):
+            return self.send(200, {"data": AG_LOG, "oldest": ""})
         if self.path == "/control/stats":
             return self.send(200, {
                 "time_units": "hours", "dns_queries": [0] * 24, "num_dns_queries": 80, "num_blocked_filtering": 10,
@@ -262,6 +292,21 @@ def main():
     ph.apply("allow", "tracked.example.com")
     assert ph.read_review() == []
     PH["allow"], PH["deny"] = set(), set()
+
+    # troubleshoot: blocked names of one device in a time window, from both logs together
+    window = (LOG_TIME - 60, LOG_TIME + 60)
+    found = blocked_lookups([ph, ag], "192.0.2.50", *window)
+    assert [(r["domain"], r["servers"]) for r in found["rows"]] == [
+        ("ads.example.com", {"Pi-hole": 1, "AdGuard": 1}),
+        ("alias.example.com", {"Pi-hole": 1}),
+    ], found
+    assert found["rows"][1]["reasons"] == ["blocklist, through alias x.example.net"]
+    assert found["queries"] == {"Pi-hole": 4, "AdGuard": 2} and not found["errors"], found
+    seen, _ = recent_clients([ph, ag], *window)
+    assert seen == [{"ip": "192.0.2.50", "name": "phone", "queries": 6},
+                    {"ip": "192.0.2.51", "name": "", "queries": 1}], seen
+    broken = blocked_lookups([PiHole(base, "nope"), ag], "192.0.2.50", *window)
+    assert [r["domain"] for r in broken["rows"]] == ["ads.example.com"] and broken["errors"][0].startswith("Pi-hole")
 
     # wrong password
     try:

@@ -70,6 +70,7 @@ and the statistics period set in AdGuard Home.
 | Dashboard (web), Add to allow / deny (desktop) | Add a website to one list on both servers, or remove it from both |
 | Allowed, Denied | Every entry on those lists, with a column per server |
 | History | What was added or removed here, when, on which server and by what |
+| Troubleshoot (web) | Pick a device, Start, use the app, Stop: see what was blocked for it and allow or keep each |
 | Sync Pi-hole and AdGuard | Add to each server what only the other has, after you confirm |
 | Check local DNS | Read only: compare local names and check the required ones |
 | Add missing local DNS | Add required names that are missing, after you confirm |
