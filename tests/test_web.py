@@ -168,6 +168,17 @@ def main():
         for bad in ({}, {"client": "phone", "since": since}, {"client": "192.0.2.50", "since": since - 7200}):
             assert post("/api/troubleshoot/result", bad).status_code == 400, bad
 
+        # review tab
+        post("/api/apply", {"site": "seen.example.com", "action": "allow", "servers": web.SERVERS, "review": True})
+        waiting = get("/api/review").json()["items"]
+        assert [i["domain"] for i in waiting] == ["seen.example.com"], waiting
+        for bad in ({}, {"action": "remove", "domains": ["seen.example.com"]}, {"action": "allow", "domains": []},
+                    {"action": "allow", "domains": ["other.example.com"]}):
+            assert post("/api/review", bad).status_code == 400, bad
+        assert post("/api/review", {"action": "allow", "domains": ["seen.example.com"]}).ok
+        assert get("/api/review").json()["items"] == []
+        post("/api/apply", {"site": "seen.example.com", "action": "remove", "servers": web.SERVERS})
+
         found = get("/api/dns").json()
         assert found["missing"] and (fake.HOSTS, fake.REWRITES) == before[2:]
         wanted = [m for m in found["missing"] if m["server"] == "Pi-hole"]

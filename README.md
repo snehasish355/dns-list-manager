@@ -70,6 +70,7 @@ and the statistics period set in AdGuard Home.
 | Dashboard (web), Add to allow / deny (desktop) | Add a website to one list on both servers, or remove it from both |
 | Allowed, Denied | Every entry on those lists, with a column per server |
 | History | What was added or removed here, when, on which server and by what |
+| Review (web) | Tick one, several or all marked entries and allow or deny them on both servers |
 | Troubleshoot (web) | Pick a device, Start, use the app, Stop: see what was blocked for it and allow or keep each |
 | Sync Pi-hole and AdGuard | Add to each server what only the other has, after you confirm |
 | Check local DNS | Read only: compare local names and check the required ones |
@@ -102,6 +103,9 @@ An entry whose Pi-hole comment starts with `review:` is highlighted in the web a
 - **Deny** a domain that was on your allow list.
 
 In the web app you can also tick **It was blocked** when allowing, which marks the entry in any case.
+
+The web app's **Review** tab lists every marked entry: tick them, then **Allow selected** or
+**Deny selected**. Either one settles the entry on both servers and removes the mark.
 
 Choose the same action again to keep the entry (the mark goes away), or **Remove from lists**. **Remove**
 followed by **Deny** does not count as a change of side. Marks are kept in Pi-hole only, so nothing is marked

@@ -510,17 +510,23 @@ class PiHole:
         finally:
             self._logout()
 
-    def read_review(self, typ: str = "allow") -> List[str]:
-        """Domains on the allow or deny list still marked for a manual check."""
+    def read_marks(self) -> List[dict]:
+        """Entries still marked for a manual check: {"list", "domain", "note"}."""
         self._login()
         try:
-            return sorted(
-                self._parse(item).domain
-                for item in self._domains()
-                if item["type"] == typ and (item.get("comment") or "").startswith(REVIEW)
-            )
+            marks = {}
+            for item in self._domains():
+                comment = item.get("comment") or ""
+                if comment.startswith(REVIEW):
+                    domain = self._parse(item).domain
+                    marks[item["type"], domain] = comment[len(REVIEW) :].strip()
+            return [{"list": typ, "domain": d, "note": note} for (typ, d), note in sorted(marks.items())]
         finally:
             self._logout()
+
+    def read_review(self, typ: str = "allow") -> List[str]:
+        """Domains on the allow or deny list still marked for a manual check."""
+        return [m["domain"] for m in self.read_marks() if m["list"] == typ]
 
     def _on_blocklist(self, domain: str) -> bool:
         """Whether a subscribed list blocks the domain."""
@@ -557,23 +563,41 @@ class PiHole:
         """
         self._login()
         try:
-            items = self._domains()
-            note = ""
-            if comment is None and action != "remove":
-                comment, note = self._mark(action, domain, items)  # before the old entry goes
-            # Clear this domain from both lists first (exact and subdomain forms).
-            for item in items:
-                entry = self._parse(item)
-                if entry.domain == domain and entry.scope != "pattern":
-                    self._delete(item["type"], item["kind"], item["domain"])
-            if action == "remove":
-                return "removed from allow and deny lists"
-            typ = "deny" if action == "block" else "allow"
-            kind, value = self._entry(domain)
-            result = self._add(typ, kind, value, comment)
-            return f"{domain} {result} ({typ} list){note}"
+            return self._change(action, domain, comment)
         finally:
             self._logout()
+
+    def apply_checked(self, action: str, domains: List[str]) -> List[str]:
+        """Allow or block domains a person has just checked, in one session, without a review mark."""
+        self._login()
+        try:
+            lines = []
+            for domain in domains:
+                try:
+                    lines.append(f"{self.name}: {self._change(action, domain, COMMENT)}")
+                except Exception as exc:
+                    lines.append(f"{self.name}: FAILED - {domain} - {exc}")
+            return lines
+        finally:
+            self._logout()
+
+    def _change(self, action: str, domain: str, comment: Optional[str]) -> str:
+        """The change itself. The caller has logged in."""
+        items = self._domains()
+        note = ""
+        if comment is None and action != "remove":
+            comment, note = self._mark(action, domain, items)  # before the old entry goes
+        # Clear this domain from both lists first (exact and subdomain forms).
+        for item in items:
+            entry = self._parse(item)
+            if entry.domain == domain and entry.scope != "pattern":
+                self._delete(item["type"], item["kind"], item["domain"])
+        if action == "remove":
+            return "removed from allow and deny lists"
+        typ = "deny" if action == "block" else "allow"
+        kind, value = self._entry(domain)
+        result = self._add(typ, kind, value, comment)
+        return f"{domain} {result} ({typ} list){note}"
 
 
 # --------------------------------------------------------------------------- #
@@ -756,6 +780,15 @@ class AdGuard:
         self._set_rules(rules)
         return summary
 
+    def apply_checked(self, action: str, domains: List[str]) -> List[str]:
+        """Allow or block several domains with one write, so AdGuard reloads its filters once."""
+        rules = self._user_rules()
+        for domain in domains:
+            rules = [kept for kept in (self._without(x, domain) for x in rules) if kept is not None]
+        self._set_rules(rules + [self._rule(action, domain) for domain in domains])
+        word = "allow" if action == "allow" else "deny"
+        return [f"{self.name}: {domain} added ({word} list)" for domain in domains]
+
 
 def make_targets(settings: Dict[str, str]) -> Tuple[PiHole, AdGuard]:
     """Clients for both servers from load_settings()."""
@@ -765,6 +798,46 @@ def make_targets(settings: Dict[str, str]) -> Tuple[PiHole, AdGuard]:
             settings["ADGUARD_URL"], settings["ADGUARD_USER"], settings["ADGUARD_PASSWORD"], settings["CA_CERT"]
         ),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Review: entries a person still has to check
+# --------------------------------------------------------------------------- #
+def review_items(pihole, adguard) -> dict:
+    """Marked entries with how each server treats them. The marks are kept in Pi-hole."""
+    marks = pihole.read_marks()
+    found, errors = {}, []
+    for t in (pihole, adguard):
+        try:
+            found[t.name] = t.read_lists()
+        except Exception as exc:
+            errors.append(f"{t.name}: FAILED - {exc}")
+    for mark in marks:
+        mark["states"] = {
+            name: _state(found[name], mark["list"], mark["domain"]) if name in found else "?"
+            for name in (pihole.name, adguard.name)
+        }
+    return {"items": marks, "errors": errors}
+
+
+def decide_reviews(pihole, adguard, action: str, domains: List[str]) -> List[str]:
+    """Allow or block marked entries on both servers and clear their marks.
+
+    AdGuard goes first: if it fails, Pi-hole is left alone, so the marks stay and nothing is half done.
+    """
+    marked = {m["domain"] for m in pihole.read_marks()}
+    chosen = [d for d in dict.fromkeys(domains) if d in marked and _DOMAIN.fullmatch(d)]
+    if not chosen:
+        raise ValueError("None of those are waiting for review. Reload the list.")
+    try:
+        lines = adguard.apply_checked(action, chosen)
+    except Exception as exc:
+        raise RuntimeError(f"{adguard.name} failed, so nothing was changed: {exc}") from exc
+    lines += pihole.apply_checked(action, chosen)
+    if action == "block":
+        entries = pihole.read_lists()
+        lines += [f"{pihole.name}: WARNING - {w}" for w in (leftover_warning(entries, action, d) for d in chosen) if w]
+    return lines
 
 
 # --------------------------------------------------------------------------- #

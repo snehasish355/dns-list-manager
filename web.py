@@ -32,6 +32,7 @@ from core import (
     blocked_lookups,
     check_local,
     check_sync,
+    decide_reviews,
     leftover_warning,
     list_rows,
     load_settings,
@@ -41,6 +42,7 @@ from core import (
     preview,
     read_history,
     recent_clients,
+    review_items,
     snapshot_local,
     track,
 )
@@ -163,6 +165,25 @@ def get_stats(state, body):
     return {"servers": servers}
 
 
+def get_review(state, body):
+    return review_items(*state.targets())
+
+
+def post_review(state, body):
+    action, domains = body.get("action"), body.get("domains")
+    if action not in ("allow", "block") or not isinstance(domains, list) or not 0 < len(domains) <= 500:
+        raise ApiError(400, "Tick at least one entry and choose Allow or Deny.")
+    targets = state.targets()
+    log = [f"--- review: {'allow' if action == 'allow' else 'deny'} {len(domains)} ---"]
+    with state.writes:
+        track(
+            targets, "Review",
+            lambda: log.extend(decide_reviews(*targets, action, [str(d) for d in domains])),
+            state.history, log.append,
+        )
+    return {"log": log}
+
+
 def get_clients(state, body):
     now = time.time()
     clients, errors = recent_clients(state.targets(), now - 15 * 60, now + CLOCK_MARGIN)
@@ -277,6 +298,8 @@ ROUTES = {
     ("GET", "/api/lists"): get_lists,
     ("GET", "/api/stats"): get_stats,
     ("GET", "/api/history"): get_history,
+    ("GET", "/api/review"): get_review,
+    ("POST", "/api/review"): post_review,
     ("GET", "/api/clients"): get_clients,
     ("POST", "/api/troubleshoot/start"): post_troubleshoot_start,
     ("POST", "/api/troubleshoot/result"): post_troubleshoot_result,

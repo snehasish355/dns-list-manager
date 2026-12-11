@@ -196,6 +196,14 @@ button.small { padding: 3px 10px; font-size: .85rem; }
 .actions button + button { margin-left: 6px; }
 tr.kept td { opacity: .55; }
 
+/* ---- review ------------------------------------------------------------- */
+button.danger { color: var(--red); border-color: var(--red); }
+button.danger:hover { background: var(--red-soft); }
+#tab-review .toolbar { padding-top: 10px; }
+.review-table th:first-child, .review-table td:first-child { width: 48px; }
+.review-table td:nth-child(2) { white-space: normal; overflow-wrap: anywhere; color: var(--heading); }
+.review-table td.why { white-space: normal; color: var(--muted); font-size: .85rem; }
+
 /* ---- activity log ------------------------------------------------------- */
 .card h2.log-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px;
   padding-bottom: 8px; }

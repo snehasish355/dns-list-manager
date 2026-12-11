@@ -21,6 +21,7 @@ from core import (  # noqa: E402
     apply_sync,
     check_local,
     check_sync,
+    decide_reviews,
     extract_domain,
     leftover_warning,
     list_rows,
@@ -32,6 +33,7 @@ from core import (  # noqa: E402
     preview,
     read_history,
     recent_clients,
+    review_items,
     snapshot_local,
     track,
 )
@@ -307,6 +309,36 @@ def main():
                     {"ip": "192.0.2.51", "name": "", "queries": 1}], seen
     broken = blocked_lookups([PiHole(base, "nope"), ag], "192.0.2.50", *window)
     assert [r["domain"] for r in broken["rows"]] == ["ads.example.com"] and broken["errors"][0].startswith("Pi-hole")
+
+    # review tab: marked entries are decided together; unmarked names are never touched
+    PH["allow"], PH["deny"], AG["rules"] = set(), set(), ["||keep.example.com^"]
+    for name in ("one.example.com", "two.example.com", "three.example.com"):
+        ph.apply("allow", name, REVIEW + " 2026-01-01 was blocked")
+        ag.apply("allow", name)
+    ph.apply("allow", "settled.example.com")
+    items = review_items(ph, ag)["items"]
+    assert [(i["list"], i["domain"], i["note"], i["states"]) for i in items][0] == (
+        "allow", "one.example.com", "2026-01-01 was blocked", {"Pi-hole": "yes", "AdGuard": "yes"}), items
+    decide_reviews(ph, ag, "block", ["one.example.com", "two.example.com", "settled.example.com"])
+    assert ph.read_review() == ["three.example.com"] and ph.read_review("deny") == []  # not marked again
+    assert ("regex", r"(\.|^)settled\.example\.com$") in PH["allow"] and r"/(\.|^)one\.example\.com$/" in AG["rules"]
+    assert AG["rules"][0] == "||keep.example.com^" and AdGuard._rule("allow", "one.example.com") not in AG["rules"]
+    decide_reviews(ph, ag, "allow", ["three.example.com"])
+    assert review_items(ph, ag)["items"] == [] and AG["rules"].count(AdGuard._rule("allow", "three.example.com")) == 1
+    for bad in (["settled.example.com"], []):
+        try:
+            decide_reviews(ph, ag, "allow", bad)
+            raise SystemExit("decided on an unmarked name")
+        except ValueError:
+            pass
+    ph.apply("allow", "stay.example.com", REVIEW + " x")
+    try:
+        decide_reviews(ph, AdGuard("http://127.0.0.1:9", "u", "p"), "block", ["stay.example.com"])
+        raise SystemExit("expected AdGuard to fail")
+    except RuntimeError as e:
+        assert "nothing was changed" in str(e)
+    assert ph.read_review() == ["stay.example.com"]
+    PH["allow"], PH["deny"] = set(), set()
 
     # wrong password
     try:

@@ -27,6 +27,7 @@
         <button data-tab="dashboard" class="active">Dashboard</button>
         <button data-tab="allow">Allowed</button>
         <button data-tab="deny">Denied</button>
+        <button data-tab="review">Review</button>
         <button data-tab="history">History</button>
         <button data-tab="trouble">Troubleshoot</button>
       </nav>
@@ -86,6 +87,26 @@
           <table class="lists">
             <thead><tr><th>Domain</th><th>Pi-hole</th><th>AdGuard</th></tr></thead>
             <tbody id="list-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-review" class="card" hidden>
+        <p class="hint">Entries that moved between blocked and allowed. Tick them, then decide.
+          Either choice removes the review mark.</p>
+        <div class="toolbar">
+          <button id="r-allow" class="job primary">Allow selected</button>
+          <button id="r-deny" class="job danger">Deny selected</button>
+          <button id="r-reload" class="job">Refresh</button>
+          <span id="r-count" class="muted" aria-live="polite"></span>
+        </div>
+        <div class="scroll">
+          <table class="review-table">
+            <thead><tr>
+              <th><input type="checkbox" id="r-all" aria-label="Select all"></th>
+              <th>Domain</th><th>Now on</th><th>Why marked</th><th>Pi-hole</th><th>AdGuard</th>
+            </tr></thead>
+            <tbody id="r-rows"></tbody>
           </table>
         </div>
       </section>

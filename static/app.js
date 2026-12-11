@@ -136,9 +136,9 @@ function showLists() {
   rows.sort((a, b) => review.has(b[0]) - review.has(a[0]));
   fill($("list-rows"), rows, review);
   $("review-note").hidden = !review.size;
-  const [before, choice] = tab === "allow" ? ["blocked", "Allow"] : ["allowed", "Deny"];
+  const before = tab === "allow" ? "blocked" : "allowed";
   $("review-note").textContent = `${review.size} highlighted: ${before} before. `
-    + `To keep one, choose ${choice} for it on the Dashboard; to undo, choose Remove from lists.`;
+    + `To keep or change them, use the Review tab.`;
   $("count").textContent = `${rows.length} of ${lists[tab].length} rows (your own lists only).`;
 }
 
@@ -250,9 +250,11 @@ function selectTab(name) {
   $("tab-dashboard").hidden = name !== "dashboard";
   $("tab-list").hidden = name !== "allow" && name !== "deny";
   $("tab-history").hidden = name !== "history";
+  $("tab-review").hidden = name !== "review";
   $("tab-trouble").hidden = name !== "trouble";
   showLists();
   if (name === "history") run(loadHistory);
+  else if (name === "review") run(loadReview);
   else if (name === "trouble") {
     if (!$("t-client").options.length) run(loadClients);
   } else if (name !== "dashboard" && !lists) run(loadLists);
@@ -318,6 +320,7 @@ $("logout").addEventListener("click", async () => {
   stopRecording();
   $("t-rows").replaceChildren();
   $("t-client").replaceChildren();
+  $("r-rows").replaceChildren();
   $("stats-refresh").disabled = false;
   selectTab("dashboard");
   showLogin(true);
@@ -344,6 +347,68 @@ $("apply").addEventListener("submit", (event) => {
     $("review").checked = false; // never carried over to the next website
     lists = null;
   });
+});
+
+// ---- review: decide on entries that changed sides ---------------------------
+const ticked = () => [...document.querySelectorAll("#r-rows input:checked")].map((box) => box.value);
+
+function countTicked() {
+  const total = $("r-rows").querySelectorAll("input").length;
+  const chosen = ticked().length;
+  $("r-all").checked = total > 0 && chosen === total;
+  $("r-all").indeterminate = chosen > 0 && chosen < total;
+  $("r-all").disabled = !total;
+  $("r-count").textContent = total ? `${chosen} of ${total} selected` : "Nothing is waiting for review.";
+}
+
+function badge(text) {
+  const cell = make("td");
+  cell.append(make("span", `badge ${BADGES.get(text) ?? "off"}`, text));
+  return cell;
+}
+
+async function loadReview() {
+  const { items, errors } = await api("/api/review");
+  errors.forEach(say);
+  $("r-rows").replaceChildren(...items.map((item) => {
+    const tr = document.createElement("tr");
+    const box = make("input");
+    box.type = "checkbox";
+    box.value = item.domain;
+    box.setAttribute("aria-label", `Select ${item.domain}`);
+    const first = make("td");
+    first.append(box);
+    tr.append(first, make("td", "", item.domain), badge(item.list), make("td", "why", item.note),
+      badge(item.states["Pi-hole"]), badge(item.states.AdGuard));
+    return tr;
+  }));
+  countTicked();
+}
+
+function decide(action) {
+  const domains = ticked();
+  if (!domains.length) {
+    say("Tick at least one entry first.");
+    return;
+  }
+  const verb = action === "allow" ? "Allow" : "Deny";
+  let shown = domains.slice(0, 15).join("\n");
+  if (domains.length > 15) shown += `\n...and ${domains.length - 15} more`;
+  if (!window.confirm(`${verb} ${domains.length} on Pi-hole and AdGuard, with their subdomains?\n\n${shown}`)) return;
+  run(async () => {
+    (await api("/api/review", { action, domains })).log.forEach(say);
+    lists = null;
+    await loadReview();
+  });
+}
+
+$("r-allow").addEventListener("click", () => decide("allow"));
+$("r-deny").addEventListener("click", () => decide("block"));
+$("r-reload").addEventListener("click", () => run(loadReview));
+$("r-rows").addEventListener("change", countTicked);
+$("r-all").addEventListener("change", () => {
+  document.querySelectorAll("#r-rows input").forEach((box) => (box.checked = $("r-all").checked));
+  countTicked();
 });
 
 // ---- troubleshoot: what gets blocked while one device uses an app ------------
