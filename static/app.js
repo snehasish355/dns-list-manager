@@ -121,25 +121,62 @@ function fill(tbody, rows, review = new Set()) {
   }));
 }
 
+let unneeded = null; // { allow: Map, deny: Map } of domain -> why, once a scan has run
+
 function showLists() {
   $("review-note").hidden = true;
+  $("l-rows").replaceChildren();
   if (!lists || (tab !== "allow" && tab !== "deny")) {
-    fill($("list-rows"), []);
     $("count").textContent = "Not loaded yet.";
+    countList();
     return;
   }
-  const wanted = $("filter").value.trim().toLowerCase();
-  const rows = lists[tab].filter((row) => row[0].toLowerCase().includes(wanted));
   // Entries that changed sides are highlighted until someone has checked them.
   const review = new Set(tab === "allow" ? lists.review : lists.review_deny);
-  // Marked rows come first, so they are not lost in a long list.
-  rows.sort((a, b) => review.has(b[0]) - review.has(a[0]));
-  fill($("list-rows"), rows, review);
+  const removable = new Set(lists.removable[tab]);
+  const spare = unneeded ? unneeded[tab] : new Map();
+  // Rows that need a look come first, so they are not lost in a long list.
+  const weight = (row) => (spare.has(row[0]) ? 2 : 0) + (review.has(row[0]) ? 1 : 0);
+  const rows = [...lists[tab]].sort((a, b) => weight(b) - weight(a));
+  $("l-rows").replaceChildren(...rows.map(([domain, pihole, adguard]) => {
+    const tr = document.createElement("tr");
+    tr.dataset.domain = domain.toLowerCase();
+    const first = tickCell(domain);
+    if (!removable.has(domain)) {
+      const box = first.firstElementChild;
+      box.disabled = true;
+      box.title = "Part of a grouped or pattern rule. Change it on the server.";
+    }
+    const name = make("td", "", domain);
+    if (review.has(domain)) {
+      tr.className = "review";
+      name.append(make("span", "badge warn tag", "review"));
+    }
+    if (spare.has(domain)) {
+      tr.dataset.unneeded = "yes";
+      const note = make("span", "badge info tag", "not needed");
+      note.title = spare.get(domain);
+      name.append(note);
+    }
+    tr.append(first, name, badge(pihole), badge(adguard));
+    return tr;
+  }));
   $("review-note").hidden = !review.size;
   const before = tab === "allow" ? "blocked" : "allowed";
   $("review-note").textContent = `${review.size} highlighted: ${before} before. `
-    + `To keep or change them, use the Review tab.`;
-  $("count").textContent = `${rows.length} of ${lists[tab].length} rows (your own lists only).`;
+    + "To keep or change them, use the Review tab.";
+  filterList();
+}
+
+// Hiding rows, not redrawing them, keeps the ticks while filtering.
+function filterList() {
+  const wanted = $("filter").value.trim().toLowerCase();
+  const only = $("only-unneeded").checked;
+  const rows = [...$("l-rows").children];
+  for (const tr of rows) tr.hidden = !tr.dataset.domain.includes(wanted) || (only && !tr.dataset.unneeded);
+  const shown = rows.filter((tr) => !tr.hidden).length;
+  $("count").textContent = `${shown} of ${rows.length} rows (your own lists only).`;
+  countList();
 }
 
 async function loadLists() {
@@ -321,6 +358,10 @@ $("logout").addEventListener("click", async () => {
   $("t-rows").replaceChildren();
   $("t-client").replaceChildren();
   $("r-rows").replaceChildren();
+  unneeded = null;
+  $("l-rows").replaceChildren();
+  $("only-unneeded").checked = false;
+  $("only-unneeded").disabled = true;
   $("stats-refresh").disabled = false;
   selectTab("dashboard");
   showLogin(true);
@@ -349,17 +390,48 @@ $("apply").addEventListener("submit", (event) => {
   });
 });
 
-// ---- review: decide on entries that changed sides ---------------------------
-const ticked = () => [...document.querySelectorAll("#r-rows input:checked")].map((box) => box.value);
+// ---- tables with tick boxes ---------------------------------------------------
+const ticked = (rows) => [...$(rows).querySelectorAll("input:checked")].map((box) => box.value);
 
-function countTicked() {
-  const total = $("r-rows").querySelectorAll("input").length;
-  const chosen = ticked().length;
-  $("r-all").checked = total > 0 && chosen === total;
-  $("r-all").indeterminate = chosen > 0 && chosen < total;
-  $("r-all").disabled = !total;
-  $("r-count").textContent = total ? `${chosen} of ${total} selected` : "Nothing is waiting for review.";
+const shownBoxes = (prefix) => [...$(`${prefix}-rows`).querySelectorAll("tr:not([hidden]) input:not(:disabled)")];
+
+function countTicked(prefix, empty) {
+  const boxes = shownBoxes(prefix);
+  const shown = boxes.filter((box) => box.checked).length;
+  const chosen = ticked(`${prefix}-rows`).length;
+  const all = $(`${prefix}-all`);
+  all.checked = boxes.length > 0 && shown === boxes.length;
+  all.indeterminate = shown > 0 && shown < boxes.length;
+  all.disabled = !boxes.length;
+  $(`${prefix}-count`).textContent = boxes.length || chosen ? `${chosen} selected` : empty;
 }
+
+function tickCell(domain) {
+  const box = make("input");
+  box.type = "checkbox";
+  box.value = domain;
+  box.setAttribute("aria-label", `Select ${domain}`);
+  const cell = make("td");
+  cell.append(box);
+  return cell;
+}
+
+function wireTicks(prefix, count) {
+  $(`${prefix}-rows`).addEventListener("change", count);
+  $(`${prefix}-all`).addEventListener("change", () => {
+    shownBoxes(prefix).forEach((box) => (box.checked = $(`${prefix}-all`).checked));
+    count();
+  });
+}
+
+function confirmDomains(question, domains) {
+  let shown = domains.slice(0, 15).join("\n");
+  if (domains.length > 15) shown += `\n...and ${domains.length - 15} more`;
+  return window.confirm(`${question}\n\n${shown}`);
+}
+
+// ---- review: decide on entries that changed sides ---------------------------
+const countReview = () => countTicked("r", "Nothing is waiting for review.");
 
 function badge(text) {
   const cell = make("td");
@@ -372,29 +444,25 @@ async function loadReview() {
   errors.forEach(say);
   $("r-rows").replaceChildren(...items.map((item) => {
     const tr = document.createElement("tr");
-    const box = make("input");
-    box.type = "checkbox";
-    box.value = item.domain;
-    box.setAttribute("aria-label", `Select ${item.domain}`);
-    const first = make("td");
-    first.append(box);
-    tr.append(first, make("td", "", item.domain), badge(item.list), make("td", "why", item.note),
+    tr.append(tickCell(item.domain), make("td", "", item.domain), badge(item.list), make("td", "why", item.note),
       badge(item.states["Pi-hole"]), badge(item.states.AdGuard));
     return tr;
   }));
-  countTicked();
+  countReview();
 }
 
 function decide(action) {
-  const domains = ticked();
+  const domains = ticked("r-rows");
   if (!domains.length) {
     say("Tick at least one entry first.");
     return;
   }
-  const verb = action === "allow" ? "Allow" : "Deny";
-  let shown = domains.slice(0, 15).join("\n");
-  if (domains.length > 15) shown += `\n...and ${domains.length - 15} more`;
-  if (!window.confirm(`${verb} ${domains.length} on Pi-hole and AdGuard, with their subdomains?\n\n${shown}`)) return;
+  const question = {
+    allow: `Allow ${domains.length} on Pi-hole and AdGuard, with their subdomains?`,
+    block: `Deny ${domains.length} on Pi-hole and AdGuard, with their subdomains?`,
+    remove: `Remove ${domains.length} from both lists on Pi-hole and AdGuard?`,
+  }[action];
+  if (!confirmDomains(question, domains)) return;
   run(async () => {
     (await api("/api/review", { action, domains })).log.forEach(say);
     lists = null;
@@ -404,12 +472,43 @@ function decide(action) {
 
 $("r-allow").addEventListener("click", () => decide("allow"));
 $("r-deny").addEventListener("click", () => decide("block"));
+$("r-remove").addEventListener("click", () => decide("remove"));
 $("r-reload").addEventListener("click", () => run(loadReview));
-$("r-rows").addEventListener("change", countTicked);
-$("r-all").addEventListener("change", () => {
-  document.querySelectorAll("#r-rows input").forEach((box) => (box.checked = $("r-all").checked));
-  countTicked();
+wireTicks("r", countReview);
+
+// ---- allow and deny tables: remove ticked rows, find the ones not needed ----
+const countList = () => countTicked("l", "");
+
+$("only-unneeded").addEventListener("change", filterList);
+
+$("unneeded").addEventListener("click", () => run(async () => {
+  say("--- find entries that are not needed ---");
+  say("Downloading the blocklists, this can take a minute.");
+  const result = await api("/api/unneeded", {});
+  result.errors.forEach(say);
+  const found = (list) => new Map(result.items.filter((i) => i.list === list).map((i) => [i.domain, i.why]));
+  unneeded = { allow: found("allow"), deny: found("deny") };
+  const { allow, deny, lists: read } = result.checked;
+  say(`Checked ${allow} allowed and ${deny} denied names against ${read} blocklists.`);
+  say(`Not needed: ${unneeded.allow.size} on the allow list, ${unneeded.deny.size} on the deny list.`);
+  $("only-unneeded").disabled = false;
+  showLists();
+}));
+
+$("l-remove").addEventListener("click", () => {
+  const domains = ticked("l-rows");
+  if (!domains.length) {
+    say("Tick at least one entry first.");
+    return;
+  }
+  if (!confirmDomains(`Remove ${domains.length} from Pi-hole and AdGuard?`, domains)) return;
+  run(async () => {
+    (await api("/api/remove", { domains })).log.forEach(say);
+    domains.forEach((d) => unneeded && (unneeded.allow.delete(d), unneeded.deny.delete(d)));
+    await loadLists();
+  });
 });
+wireTicks("l", countList);
 
 // ---- troubleshoot: what gets blocked while one device uses an app ------------
 let recording = null; // { client, since, timer }
@@ -515,7 +614,7 @@ $("t-stop").addEventListener("click", () => {
 
 $("log-clear").addEventListener("click", () => $("log").replaceChildren());
 
-$("filter").addEventListener("input", showLists);
+$("filter").addEventListener("input", filterList);
 
 $("refresh").addEventListener("click", () => run(loadLists));
 

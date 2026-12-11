@@ -167,8 +167,9 @@ th { position: sticky; top: 0; z-index: 1; background: var(--soft); color: var(-
 tbody tr:hover { background: var(--soft); }
 tbody tr:last-child td { border-bottom: 0; }
 tbody:empty::after { content: "Nothing to show."; display: block; padding: 20px; color: var(--muted); }
-.lists td:first-child { white-space: normal; overflow-wrap: anywhere; color: var(--heading); }
-.lists th:not(:first-child), .lists td:not(:first-child) { width: 130px; }
+.lists th:first-child, .lists td:first-child { width: 48px; }
+.lists td:nth-child(2) { white-space: normal; overflow-wrap: anywhere; color: var(--heading); }
+.lists th:nth-child(n + 3), .lists td:nth-child(n + 3) { width: 130px; }
 
 .badge { display: inline-block; padding: 1px 9px; border-radius: 10px; font-size: .82rem; font-weight: 600; }
 .good { background: var(--green-soft); color: var(--heading); }
@@ -201,6 +202,7 @@ button.danger { color: var(--red); border-color: var(--red); }
 button.danger:hover { background: var(--red-soft); }
 #tab-review .toolbar { padding-top: 10px; }
 .review-table th:first-child, .review-table td:first-child { width: 48px; }
+.only { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .review-table td:nth-child(2) { white-space: normal; overflow-wrap: anywhere; color: var(--heading); }
 .review-table td.why { white-space: normal; color: var(--muted); font-size: .85rem; }
 
@@ -235,5 +237,5 @@ button.danger:hover { background: var(--red-soft); }
   .segmented span { text-align: center; }
   th, td { padding: 8px; }
   th:first-child, td:first-child { padding-left: 12px; }
-  .lists th:not(:first-child), .lists td:not(:first-child) { width: auto; }
+  .lists th:nth-child(n + 3), .lists td:nth-child(n + 3) { width: auto; }
 }

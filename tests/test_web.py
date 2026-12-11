@@ -172,12 +172,23 @@ def main():
         post("/api/apply", {"site": "seen.example.com", "action": "allow", "servers": web.SERVERS, "review": True})
         waiting = get("/api/review").json()["items"]
         assert [i["domain"] for i in waiting] == ["seen.example.com"], waiting
-        for bad in ({}, {"action": "remove", "domains": ["seen.example.com"]}, {"action": "allow", "domains": []},
+        for bad in ({}, {"action": "drop", "domains": ["seen.example.com"]}, {"action": "allow", "domains": []},
                     {"action": "allow", "domains": ["other.example.com"]}):
             assert post("/api/review", bad).status_code == 400, bad
         assert post("/api/review", {"action": "allow", "domains": ["seen.example.com"]}).ok
         assert get("/api/review").json()["items"] == []
         post("/api/apply", {"site": "seen.example.com", "action": "remove", "servers": web.SERVERS})
+
+        # find not needed, then remove ticked names from both servers
+        post("/api/apply", {"site": "idle.example.com", "action": "allow", "servers": web.SERVERS})
+        web.find_redundant = lambda *targets, **kw: {"items": [], "checked": {}, "errors": []}
+        assert post("/api/unneeded", {}).ok
+        lists = get("/api/lists").json()
+        assert "idle.example.com" in lists["removable"]["allow"], lists["removable"]
+        for bad in ({}, {"domains": []}, {"domains": ["never-listed.example.com"]}):
+            assert post("/api/remove", bad).status_code == 400, bad
+        assert post("/api/remove", {"domains": ["idle.example.com"]}).ok
+        assert ("regex", r"(\.|^)idle\.example\.com$") not in fake.PH["allow"]
 
         found = get("/api/dns").json()
         assert found["missing"] and (fake.HOSTS, fake.REWRITES) == before[2:]
@@ -188,7 +199,7 @@ def main():
         assert not any("evil.lan" in line for line in fake.HOSTS)
 
         by = {c["by"] for c in get("/api/history").json()["changes"]}
-        assert by == {"Apply", "Sync", "Local DNS"}, by
+        assert by >= {"Apply", "Sync", "Local DNS"}, by
 
         # logout ends the session, and repeated wrong passwords lock the door
         assert post("/api/logout", {}).ok and get("/api/lists").status_code == 401

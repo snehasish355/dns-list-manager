@@ -6,7 +6,10 @@ and local DNS records.
 import ipaddress
 import json
 import os
+import random
 import re
+import socket
+import struct
 from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
@@ -528,6 +531,16 @@ class PiHole:
         """Domains on the allow or deny list still marked for a manual check."""
         return [m["domain"] for m in self.read_marks() if m["list"] == typ]
 
+    def blocklist_urls(self) -> List[str]:
+        """Addresses of the blocklists Pi-hole uses."""
+        self._login()
+        try:
+            r = self.s.get(f"{self.api}/lists", timeout=TIMEOUT)
+            r.raise_for_status()
+            return [x["address"] for x in r.json()["lists"] if x.get("enabled") and x.get("type", "block") == "block"]
+        finally:
+            self._logout()
+
     def _on_blocklist(self, domain: str) -> bool:
         """Whether a subscribed list blocks the domain."""
         r = self.s.get(f"{self.api}/search/{quote(domain, safe='')}", timeout=TIMEOUT)
@@ -780,11 +793,19 @@ class AdGuard:
         self._set_rules(rules)
         return summary
 
+    def blocklist_urls(self) -> List[str]:
+        """Addresses of the blocklists AdGuard uses."""
+        filters = self._get("/control/filtering/status").get("filters") or []
+        return [f["url"] for f in filters if f.get("enabled")]
+
     def apply_checked(self, action: str, domains: List[str]) -> List[str]:
         """Allow or block several domains with one write, so AdGuard reloads its filters once."""
         rules = self._user_rules()
         for domain in domains:
             rules = [kept for kept in (self._without(x, domain) for x in rules) if kept is not None]
+        if action == "remove":
+            self._set_rules(rules)
+            return [f"{self.name}: {domain} removed from custom rules" for domain in domains]
         self._set_rules(rules + [self._rule(action, domain) for domain in domains])
         word = "allow" if action == "allow" else "deny"
         return [f"{self.name}: {domain} added ({word} list)" for domain in domains]
@@ -838,6 +859,171 @@ def decide_reviews(pihole, adguard, action: str, domains: List[str]) -> List[str
         entries = pihole.read_lists()
         lines += [f"{pihole.name}: WARNING - {w}" for w in (leftover_warning(entries, action, d) for d in chosen) if w]
     return lines
+
+
+# --------------------------------------------------------------------------- #
+# Cleanup: entries that change nothing
+# --------------------------------------------------------------------------- #
+def cname_chain(name: str, server: str) -> Optional[List[str]]:
+    """The alias names a DNS server answers with, or None if it did not answer."""
+    ident = random.randrange(65536)
+    labels = b"".join(bytes([len(part)]) + part.encode("ascii") for part in name.split("."))
+    packet = struct.pack(">6H", ident, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack(">2H", 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(5)
+        try:
+            s.sendto(packet, (server, 53))
+            reply = s.recv(4096)
+        except OSError:
+            return None
+
+    def read(pos, hops=0):  # (name at pos, position after it); names may point back into the message
+        parts = []
+        while reply[pos]:
+            if reply[pos] >= 0xC0:
+                if hops > 20:
+                    raise ValueError("looping name")
+                target = struct.unpack(">H", reply[pos : pos + 2])[0] & 0x3FFF
+                return ".".join(parts + [read(target, hops + 1)[0]]), pos + 2
+            parts.append(reply[pos + 1 : pos + 1 + reply[pos]].decode("ascii", "replace"))
+            pos += reply[pos] + 1
+        return ".".join(parts), pos + 1
+
+    try:
+        got, flags, questions, answers = struct.unpack(">4H", reply[:8])
+        if got != ident or flags & 0xF not in (0, 3):  # 3: no such name, which is a real answer
+            return None
+        pos, chain = 12, []
+        for _ in range(questions):
+            pos = read(pos)[1] + 4
+        for _ in range(answers):
+            pos = read(pos)[1]
+            kind, _, _, size = struct.unpack(">2HIH", reply[pos : pos + 10])
+            pos += 10
+            if kind == 5:
+                chain.append(read(pos)[0].lower())
+            pos += size
+        return chain
+    except (IndexError, ValueError, struct.error):
+        return None
+
+
+def download_lines(url: str):
+    """Lines of a blocklist. Only web addresses can be read from here."""
+    if not url.startswith(("https://", "http://")):
+        raise ValueError(f"cannot read the list at {url}")
+    with requests.get(url, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        r.encoding = r.encoding or "utf-8"
+        yield from r.iter_lines(chunk_size=65536, decode_unicode=True)
+
+
+_SUFFIX_RULE = re.compile(r"\|\|([^\^$/*|]+)\^(?:\$[a-z,=~_-]*)?")
+
+
+def _parents(name: str) -> List[str]:
+    parts = name.split(".")
+    return [".".join(parts[i:]) for i in range(len(parts) - 1)]
+
+
+def _read_blocklist(lines, names: Set[str], roots: Set[str]):
+    """(names blocked with their subdomains, names blocked alone, roots with something blocked under them)."""
+    covers: Dict[str, List[str]] = {}
+    for name in names:
+        for parent in _parents(name):
+            covers.setdefault(parent, []).append(name)
+    whole: Set[str] = set()
+    alone: Set[str] = set()
+    under: Set[str] = set()
+    for line in lines:
+        line = line.strip().lower()
+        if not line or line[0] in "!#@/":
+            continue
+        rule = _SUFFIX_RULE.fullmatch(line)
+        if rule:
+            value = rule.group(1)
+        else:
+            parts = line.split()
+            value = parts[1] if len(parts) > 1 and parts[0] in _BLOCK_IPS else parts[0]
+        if value in covers:
+            if rule:
+                whole.update(covers[value])
+            elif value in names:
+                alone.add(value)
+        for parent in _parents(value)[1:]:
+            if parent in roots:
+                under.add(parent)
+    return whole, alone, under
+
+
+def find_redundant(pihole, adguard, resolve, fetch=download_lines, seen=None) -> dict:
+    """Entries that can be removed from both servers without changing what is blocked.
+
+    resolve(name) gives the alias names of a name, or None. fetch(url) gives a blocklist's lines.
+    Anything that cannot be checked is kept. Grouped and pattern rules are never offered.
+    """
+    entries = [t.read_lists() for t in (pihole, adguard)]
+    urls = [t.blocklist_urls() for t in (pihole, adguard)]
+    both: Entries = {**entries[1], **entries[0]}
+    allowed = sorted({e.domain for e in both if e.action == "allow" and e.scope != "pattern"})
+    denied = sorted({e.domain for e in both if e.action == "deny" and e.scope != "pattern"})
+    if seen is None:
+        now = datetime.now().timestamp()
+        logs, errors = _read_logs([pihole, adguard], now - 86400, now + 60)
+        seen = {q["name"] for rows in logs.values() for q in rows}
+    else:
+        errors = []
+
+    # Each allowed domain: itself, names seen under it, and the aliases they point to.
+    related: Dict[str, Optional[Set[str]]] = {}
+    for domain in allowed:
+        names = {domain} | {n for n in seen if n.endswith("." + domain)}
+        related[domain] = set(names)
+        for name in sorted(names)[:40]:
+            chain = resolve(name)
+            if chain is None:
+                related[domain] = None  # could not check, so it stays
+                break
+            related[domain].update(chain)
+
+    wanted = set(denied).union(*(n for n in related.values() if n))
+    results = {url: _read_blocklist(fetch(url), wanted, set(allowed)) for url in sorted(set(urls[0] + urls[1]))}
+    blocked = {n for whole, alone, _ in results.values() for n in whole | alone}
+    beneath = {n for _, _, under in results.values() for n in under}
+
+    allow_rows = []
+    for domain in allowed:
+        names = related[domain]
+        if names is None or domain in denied or domain in beneath or names & blocked:
+            continue
+        if any(e.action == "deny" and _matches(e, n) for found in entries for e in found for n in names):
+            continue
+        allow_rows.append({"list": "allow", "domain": domain, "why": "no blocklist or deny rule blocks it"})
+
+    deny_rows = []
+    for domain in denied:
+        if domain in allowed:
+            continue
+        exact = all(e.scope == "exact" for e in both if e.action == "deny" and e.domain == domain)
+        covered = all(
+            any(domain in results[url][0] or (exact and domain in results[url][1]) for url in mine) for mine in urls
+        )
+        if covered:
+            deny_rows.append({"list": "deny", "domain": domain, "why": "blocklists on both servers block it already"})
+    return {
+        "items": allow_rows + deny_rows,
+        "checked": {"allow": len(allowed), "deny": len(denied), "lists": len(results)},
+        "errors": errors,
+    }
+
+
+def remove_checked(pihole, adguard, domains: List[str]) -> List[str]:
+    """Remove domains from both servers. AdGuard goes first, so a failure there changes nothing."""
+    try:
+        lines = adguard.apply_checked("remove", domains)
+    except Exception as exc:
+        raise RuntimeError(f"{adguard.name} failed, so nothing was changed: {exc}") from exc
+    return lines + pihole.apply_checked("remove", domains)
 
 
 # --------------------------------------------------------------------------- #

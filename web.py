@@ -32,7 +32,9 @@ from core import (
     blocked_lookups,
     check_local,
     check_sync,
+    cname_chain,
     decide_reviews,
+    find_redundant,
     leftover_warning,
     list_rows,
     load_settings,
@@ -42,6 +44,7 @@ from core import (
     preview,
     read_history,
     recent_clients,
+    remove_checked,
     review_items,
     snapshot_local,
     track,
@@ -152,6 +155,12 @@ def get_lists(state, body):
         "errors": errors,
         "review": review,
         "review_deny": review_deny,
+        # names with a rule of their own, which can be removed here (not parts of grouped rules)
+        "removable": {
+            action: sorted({e.domain for found_one in found.values() for e in found_one
+                            if e.action == action and e.scope != "pattern"})
+            for action in ("allow", "deny")
+        },
     }
 
 
@@ -171,16 +180,40 @@ def get_review(state, body):
 
 def post_review(state, body):
     action, domains = body.get("action"), body.get("domains")
-    if action not in ("allow", "block") or not isinstance(domains, list) or not 0 < len(domains) <= 500:
-        raise ApiError(400, "Tick at least one entry and choose Allow or Deny.")
+    if action not in ACTIONS or not isinstance(domains, list) or not 0 < len(domains) <= 500:
+        raise ApiError(400, "Tick at least one entry and choose what to do.")
     targets = state.targets()
-    log = [f"--- review: {'allow' if action == 'allow' else 'deny'} {len(domains)} ---"]
+    log = [f"--- review: {'deny' if action == 'block' else action} {len(domains)} ---"]
     with state.writes:
         track(
             targets, "Review",
             lambda: log.extend(decide_reviews(*targets, action, [str(d) for d in domains])),
             state.history, log.append,
         )
+    return {"log": log}
+
+
+def post_unneeded(state, body):
+    server = urlparse(state.settings()["PIHOLE_URL"]).hostname
+    return find_redundant(*state.targets(), resolve=lambda name: cname_chain(name, server))
+
+
+def post_remove(state, body):
+    domains = body.get("domains")
+    if not isinstance(domains, list) or not 0 < len(domains) <= 500:
+        raise ApiError(400, "Tick at least one entry.")
+    targets = state.targets()
+    entries = [t.read_lists() for t in targets]
+    listed = {e.domain for found in entries for e in found if e.scope != "pattern"}
+    chosen = [d for d in dict.fromkeys(str(d) for d in domains) if d in listed]
+    if not chosen:
+        raise ApiError(400, "None of those have a rule of their own. Refresh the list.")
+    log = [f"--- remove {len(chosen)} ---"]
+    with state.writes:
+        track(targets, "Remove", lambda: log.extend(remove_checked(*targets, chosen)), state.history, log.append)
+        for t in targets:  # a grouped rule may still cover a removed name
+            warnings = (leftover_warning(t.read_lists(), "remove", d) for d in chosen)
+            log += [f"{t.name}: WARNING - {w}" for w in warnings if w]
     return {"log": log}
 
 
@@ -300,6 +333,8 @@ ROUTES = {
     ("GET", "/api/history"): get_history,
     ("GET", "/api/review"): get_review,
     ("POST", "/api/review"): post_review,
+    ("POST", "/api/unneeded"): post_unneeded,
+    ("POST", "/api/remove"): post_remove,
     ("GET", "/api/clients"): get_clients,
     ("POST", "/api/troubleshoot/start"): post_troubleshoot_start,
     ("POST", "/api/troubleshoot/result"): post_troubleshoot_result,

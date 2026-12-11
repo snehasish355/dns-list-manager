@@ -80,13 +80,20 @@
         <div class="toolbar">
           <input id="filter" type="search" placeholder="Filter domains" aria-label="Filter domains">
           <button id="refresh" class="job">Refresh</button>
+          <button id="unneeded" class="job">Find not needed</button>
+          <button id="l-remove" class="job danger">Remove selected from both</button>
+          <label class="only"><input type="checkbox" id="only-unneeded" disabled> Show only not needed</label>
           <span id="count" class="muted"></span>
+          <span id="l-count" class="muted" aria-live="polite"></span>
         </div>
         <p id="review-note" class="review-note" hidden></p>
         <div class="scroll">
           <table class="lists">
-            <thead><tr><th>Domain</th><th>Pi-hole</th><th>AdGuard</th></tr></thead>
-            <tbody id="list-rows"></tbody>
+            <thead><tr>
+              <th><input type="checkbox" id="l-all" aria-label="Select all shown"></th>
+              <th>Domain</th><th>Pi-hole</th><th>AdGuard</th>
+            </tr></thead>
+            <tbody id="l-rows"></tbody>
           </table>
         </div>
       </section>
@@ -97,6 +104,7 @@
         <div class="toolbar">
           <button id="r-allow" class="job primary">Allow selected</button>
           <button id="r-deny" class="job danger">Deny selected</button>
+          <button id="r-remove" class="job">Remove selected</button>
           <button id="r-reload" class="job">Refresh</button>
           <span id="r-count" class="muted" aria-live="polite"></span>
         </div>

@@ -21,8 +21,10 @@ from core import (  # noqa: E402
     apply_sync,
     check_local,
     check_sync,
+    cname_chain,
     decide_reviews,
     extract_domain,
+    find_redundant,
     leftover_warning,
     list_rows,
     load_env,
@@ -33,6 +35,7 @@ from core import (  # noqa: E402
     preview,
     read_history,
     recent_clients,
+    remove_checked,
     review_items,
     snapshot_local,
     track,
@@ -42,6 +45,11 @@ PH = {"allow": set(), "deny": set()}  # (kind, value)
 PH_OFF = set()  # values of disabled Pi-hole entries
 PH_COMMENT = {}  # value -> comment
 AG = {"rules": ["! my comment", "||keepme.com^"]}
+LIST_URL = "https://lists.example/blocklist.txt"
+LIST_LINES = [
+    "! a comment", "||ads.example.org^", "0.0.0.0 exact.example.org", "||hidden.example.net^$important",
+    "tracker.under.example.com", "||cdn.alias.example^",
+]
 GRAVITY = {"tracked.example.com"}  # names on a subscribed Pi-hole blocklist
 HOSTS = ["192.0.2.10 mynas", "192.0.2.105 other.lan"]
 LOG_TIME = 1_700_000_000  # time of the lookups in the fake query logs
@@ -137,6 +145,8 @@ class Fake(BaseHTTPRequestHandler):
             return self.send(200, {"search": {"gravity": found}})
         if self.path == "/api/stats/summary" and self.headers.get("sid") == "S1":
             return self.send(200, {"queries": {"total": 200, "blocked": 50}})
+        if self.path == "/api/lists" and self.headers.get("sid") == "S1":
+            return self.send(200, {"lists": [{"address": LIST_URL, "enabled": True, "type": "block"}]})
         if self.path.startswith("/api/queries") and self.headers.get("sid") == "S1":
             return self.send(200, {"queries": PH_LOG})
         if self.path.startswith("/control/querylog"):
@@ -149,7 +159,7 @@ class Fake(BaseHTTPRequestHandler):
         if self.path == "/control/filtering/status":
             if self.headers.get("Authorization") is None:
                 return self.send(401, {})
-            return self.send(200, {"user_rules": AG["rules"]})
+            return self.send(200, {"user_rules": AG["rules"], "filters": [{"url": LIST_URL, "enabled": True}]})
         if self.path == "/api/domains" and self.headers.get("sid") == "S1":
             items = [
                 {"type": typ, "kind": kind, "domain": value, "enabled": value not in PH_OFF, "groups": [0],
@@ -338,6 +348,31 @@ def main():
     except RuntimeError as e:
         assert "nothing was changed" in str(e)
     assert ph.read_review() == ["stay.example.com"]
+    PH["allow"], PH["deny"] = set(), set()
+
+    # cleanup: only entries that change nothing are offered
+    PH["allow"], PH["deny"], AG["rules"] = set(), set(), []
+    for name in ("harmless.example.com", "ads.example.org", "under.example.com", "viaalias.example.com",
+                 "silent.example.com", "override.example.com"):
+        ph.apply("allow", name)
+    for name in ("sub.ads.example.org", "exact.example.org", "mine.example.com", "hidden.example.net"):
+        ph.apply("block", name)
+    PH["deny"].add(("regex", r"(\.|^)(override|other)\.example\.com$"))
+    AG["rules"] = [AdGuard._rule(a, d) for a, d in (("block", "sub.ads.example.org"), ("allow", "harmless.example.com"))]
+    aliases = {"viaalias.example.com": ["edge.cdn.alias.example"], "silent.example.com": None}
+    found = find_redundant(ph, ag, lambda n: aliases.get(n, []), fetch=lambda url: LIST_LINES, seen=set())
+    assert [(i["list"], i["domain"]) for i in found["items"]] == [
+        ("allow", "harmless.example.com"),
+        ("deny", "hidden.example.net"),
+        ("deny", "sub.ads.example.org"),
+    ], found
+    # a blocked name seen under an allowed one keeps it
+    again = find_redundant(ph, ag, lambda n: [], fetch=lambda url: LIST_LINES + ["||x.harmless.example.com^"],
+                           seen={"x.harmless.example.com"})
+    assert "harmless.example.com" not in [i["domain"] for i in again["items"]], again
+    remove_checked(ph, ag, ["harmless.example.com", "sub.ads.example.org"])
+    assert ("regex", r"(\.|^)harmless\.example\.com$") not in PH["allow"] and AG["rules"] == [], AG["rules"]
+    assert cname_chain("example.com", "127.0.0.1") is None  # nothing answers there
     PH["allow"], PH["deny"] = set(), set()
 
     # wrong password

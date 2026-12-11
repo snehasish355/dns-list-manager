@@ -105,7 +105,12 @@ An entry whose Pi-hole comment starts with `review:` is highlighted in the web a
 In the web app you can also tick **It was blocked** when allowing, which marks the entry in any case.
 
 The web app's **Review** tab lists every marked entry: tick them, then **Allow selected** or
-**Deny selected**. Either one settles the entry on both servers and removes the mark.
+**Deny selected** or **Remove selected**. Each settles the entry on both servers and removes the mark.
+
+On the **Allowed** and **Denied** tabs you can tick rows and **Remove selected from both**. **Find not
+needed** tags the entries that change nothing. It tags an allowed name only if no blocklist on either server blocks it, anything under it or
+the names it is an alias for, and no deny rule matches it. It offers a denied name only if blocklists on
+both servers already cover it with its subdomains. Grouped and pattern rules are never tagged.
 
 Choose the same action again to keep the entry (the mark goes away), or **Remove from lists**. **Remove**
 followed by **Deny** does not count as a change of side. Marks are kept in Pi-hole only, so nothing is marked
